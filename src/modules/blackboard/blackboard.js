@@ -7,7 +7,7 @@
 import { InputSource, PinchZoomSource, PinchZoomSourceV2, ZoomWallDamper, VirtualDeviceType } from '../gesture/index.js';
 import { BlackboardPageManager } from './blackboard-page.js';
 import { DrawingEngine } from './drawing-engine.js';
-import { history_state, history_validate_undo, history_reset_executing } from '../history.js';
+import { history_state, history_validate_undo, history_validate_redo, history_reset_executing } from '../history.js';
 import { is_palm_by_touch_count, get_palm_center } from '../palm-eraser/palm-eraser.js';
 
 class BlackboardManager {
@@ -501,12 +501,16 @@ class BlackboardManager {
 
     _update_button_status() {
         const can_undo = history_validate_undo();
-        // 黑板自己的撤销按钮
+        const can_redo = history_validate_redo();
+        // 黑板自己的撤销/恢复按钮
         const bb_undo = document.getElementById('bbUndo');
         if (bb_undo) bb_undo.disabled = !can_undo;
+        const bb_redo = document.getElementById('bbRedo');
+        if (bb_redo) bb_redo.disabled = !can_redo;
         // 主工具栏撤销按钮（黑板开着时被隐藏，但保留状态同步）
         const dom = window.dom;
         if (dom.btnUndo) dom.btnUndo.disabled = !can_undo;
+        if (dom.btnRedo) dom.btnRedo.disabled = !can_redo;
     }
 
     /** 从主工具栏同步文字显隐状态到黑板工具栏 */
@@ -1090,6 +1094,11 @@ class BlackboardManager {
         if (bb_undo) {
             bb_undo.addEventListener('click', () => this.handle_undo());
         }
+        // 恢复
+        const bb_redo = document.getElementById('bbRedo');
+        if (bb_redo) {
+            bb_redo.addEventListener('click', () => this.handle_redo());
+        }
         
         // 翻页
         const prev_btn = document.getElementById('bbPagePrev');
@@ -1248,6 +1257,11 @@ class BlackboardManager {
 
     async handle_undo() {
         await this.drawing_engine.handle_undo();
+        this._update_button_status();
+    }
+
+    async handle_redo() {
+        await this.drawing_engine.handle_redo();
         this._update_button_status();
     }
 

@@ -244,6 +244,34 @@ export async function history_handle_undo() {
 }
 
 /**
+ * 执行重做：弹出 redo 栈顶命令并调用 redo()
+ * 与 history_handle_undo 对称：成功后命令回到 undo 栈
+ * @returns {Promise<Command|null>} 被重做的命令，无命令可重做时返回 null
+ */
+export async function history_handle_redo() {
+    if (history_state.is_executing || history_state.redo_list.length === 0) return null;
+
+    history_state.is_executing = true;
+    let command;
+    try {
+        command = history_state.redo_list.pop();
+        history_state.undo_list.push(command);
+        await command.redo();
+    } catch (err) {
+        // 失败时回滚栈状态，避免命令丢失
+        const idx = history_state.undo_list.indexOf(command);
+        if (idx > -1) history_state.undo_list.splice(idx, 1);
+        history_state.redo_list.push(command);
+        throw err;
+    } finally {
+        history_state.is_executing = false;
+    }
+
+    history_handle_state_change();
+    return command;
+}
+
+/**
  * 清空 undo/redo 栈
  */
 export function history_delete_all() {
@@ -335,6 +363,14 @@ export function history_trim_undo_front(maxSteps) {
  */
 export function history_peek_undo() {
     return history_state.undo_list[history_state.undo_list.length - 1];
+}
+
+/**
+ * 获取 redo 栈顶部命令（不移除）
+ * @returns {Command|undefined}
+ */
+export function history_peek_redo() {
+    return history_state.redo_list[history_state.redo_list.length - 1];
 }
 
 export { history_state };

@@ -17,7 +17,8 @@
         "resizable": false,
         "label": "main",
         "title": "ViewStage",
-        "visible": false
+        "visible": false,
+        "create": false
       },
       {
         "width": 560,
@@ -27,7 +28,8 @@
         "label": "splashscreen",
         "title": "ViewStage",
         "center": true,
-        "alwaysOnTop": true
+        "alwaysOnTop": true,
+        "create": false
       }
     ],
     "security": {

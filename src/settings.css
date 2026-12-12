@@ -2258,6 +2258,12 @@ button, .btn-base, .btn-primary, .btn-secondary, .btn-action,
     text-align: right;
 }
 
+.scale-slider-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
 /* ===== 折叠组 ===== */
 .setting-group {
     margin: var(--spacing-xs, 8px) 0;

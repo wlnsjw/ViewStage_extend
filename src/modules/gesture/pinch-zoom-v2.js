@@ -5,6 +5,15 @@ import { getTolerance, TOLERANCE, detectDeviceType, PINCH_MIN_DISTANCE, PINCH_FR
 const EMIT_DEAD_BAND_RATIO = 0.001;
 /** 微动死区：中点位移平方低于该阈值视为触控噪声（0.75px） */
 const EMIT_DEAD_BAND_MID_SQ = 0.75 * 0.75;
+/** 微动死区：两指连线角度变化低于该弧度值（约 0.6°）视为触控噪声 */
+const EMIT_DEAD_BAND_ANGLE = 0.0104;
+
+/** 把角度归一化到 (-PI, PI] */
+function wrap_angle(a) {
+    while (a > Math.PI) a -= Math.PI * 2;
+    while (a <= -Math.PI) a += Math.PI * 2;
+    return a;
+}
 
 /**
  * 两指捏合识别器 V2 — 增量式缩放 + 中点锚点 + 帧对齐发射
@@ -62,6 +71,7 @@ export class PinchZoomSourceV2 {
             scale: 1, centerX: 0, centerY: 0,
             originScale: 1, deltaScale: 0,
             startMidX: 0, startMidY: 0,
+            angle: 0, angleFromStart: 0, angleDelta: 0,
             finger0: this._finger0, finger1: this._finger1,
         };
 
@@ -146,6 +156,9 @@ export class PinchZoomSourceV2 {
         this._startMidY = (pos0.y + pos1.y) / 2;
         this._lastEmitMidX = this._startMidX;
         this._lastEmitMidY = this._startMidY;
+        // 两指连线初始角度（用于旋转手势）
+        this._startAngle = Math.atan2(dy, dx);
+        this._lastEmitAngle = this._startAngle;
         this._beyondTolerance = false;
 
         const tol = getTolerance(this._toleranceSet, DeviceType.Touch);
@@ -160,6 +173,8 @@ export class PinchZoomSourceV2 {
                 centerY: this._startMidY,
                 originScale: 1,
                 deltaScale: 0,
+                angle: this._startAngle,
+                angleFromStart: 0,
                 finger0: { x: pos0.x, y: pos0.y },
                 finger1: { x: pos1.x, y: pos1.y },
             });
@@ -241,6 +256,8 @@ export class PinchZoomSourceV2 {
         const currentDist = Math.sqrt(dx * dx + dy * dy);
         const midX = (f0Ev.position.x + f1Ev.position.x) / 2;
         const midY = (f0Ev.position.y + f1Ev.position.y) / 2;
+        const currentAngle = Math.atan2(dy, dx);
+        const pendingAngleDelta = wrap_angle(currentAngle - this._lastEmitAngle);
 
         // 最小距离冻结：两指几乎并拢/交叉时距离不可信（微小抖动即产生巨大增量比），
         // 冻结期间不发射 delta、不更新参考距离，跨越该区间后自动恢复链式一致。
@@ -275,7 +292,8 @@ export class PinchZoomSourceV2 {
         const emitMidDx = midX - this._lastEmitMidX;
         const emitMidDy = midY - this._lastEmitMidY;
         if (Math.abs(incrementalRatio - 1) < EMIT_DEAD_BAND_RATIO &&
-            emitMidDx * emitMidDx + emitMidDy * emitMidDy < EMIT_DEAD_BAND_MID_SQ) {
+            emitMidDx * emitMidDx + emitMidDy * emitMidDy < EMIT_DEAD_BAND_MID_SQ &&
+            Math.abs(pendingAngleDelta) < EMIT_DEAD_BAND_ANGLE) {
             return;
         }
 
@@ -283,6 +301,7 @@ export class PinchZoomSourceV2 {
         this._prevDistance = Math.max(currentDist, PINCH_MIN_DISTANCE);
         this._lastEmitMidX = midX;
         this._lastEmitMidY = midY;
+        this._lastEmitAngle = currentAngle;
 
         if (this.onPinchDelta) {
             this._finger0.x = f0Ev.position.x;
@@ -297,6 +316,9 @@ export class PinchZoomSourceV2 {
             p.deltaScale = incrementalRatio - 1.0;
             p.startMidX = this._startMidX;
             p.startMidY = this._startMidY;
+            p.angle = currentAngle;
+            p.angleFromStart = wrap_angle(currentAngle - this._startAngle);
+            p.angleDelta = pendingAngleDelta;
             this.onPinchDelta(p);
         }
     }

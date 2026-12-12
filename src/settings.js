@@ -896,6 +896,85 @@ document.addEventListener('DOMContentLoaded', async () => {
     window.settings_init_all_selects = settings_init_all_selects;
     settings_init_all_selects();
 
+    // ==================== 界面缩放（工具栏 / 侧边栏） ====================
+    // 把缩放系数限制在滑块范围内，并保留两位小数
+    function settings_ui_scale_normalize(value, fallback = 1) {
+        const num = parseFloat(value);
+        if (!isFinite(num)) return fallback;
+        const clamped = Math.min(1.5, Math.max(0.8, num));
+        return Math.round(clamped * 100) / 100;
+    }
+
+    // 更新百分比文本（如 100%）
+    function settings_ui_scale_render(valueEl, scale) {
+        if (valueEl) valueEl.textContent = Math.round(scale * 100) + '%';
+    }
+
+    // 初始化工具栏/侧边栏大小滑块：读取已保存值 + 改动即自动保存（120ms 防抖）
+    function settings_init_ui_scale() {
+        const toolbarSlider = document.getElementById('toolbarScaleSlider');
+        const toolbarValue = document.getElementById('toolbarScaleValue');
+        const sidebarSlider = document.getElementById('sidebarScaleSlider');
+        const sidebarValue = document.getElementById('sidebarScaleValue');
+        if (!toolbarSlider && !sidebarSlider) return;
+
+        // 拖动时立即生效（更新本窗口 CSS 变量），并防抖写回配置；
+        // 保存后 settings-changed 广播，主窗口据此热更新工具栏/侧边栏尺寸
+        let toolbarSaveTimer = null;
+        let sidebarSaveTimer = null;
+
+        if (toolbarSlider) {
+            toolbarSlider.addEventListener('input', () => {
+                const scale = settings_ui_scale_normalize(toolbarSlider.value);
+                settings_ui_scale_render(toolbarValue, scale);
+                document.documentElement.style.setProperty('--vs-toolbar-scale', String(scale));
+                clearTimeout(toolbarSaveTimer);
+                toolbarSaveTimer = setTimeout(() => {
+                    settings_save_all_local({ toolbarScale: scale });
+                }, 120);
+            });
+        }
+
+        if (sidebarSlider) {
+            sidebarSlider.addEventListener('input', () => {
+                const scale = settings_ui_scale_normalize(sidebarSlider.value);
+                settings_ui_scale_render(sidebarValue, scale);
+                document.documentElement.style.setProperty('--vs-sidebar-scale', String(scale));
+                clearTimeout(sidebarSaveTimer);
+                sidebarSaveTimer = setTimeout(() => {
+                    settings_save_all_local({ sidebarScale: scale });
+                }, 120);
+            });
+        }
+
+        // 读取已保存的缩放值，缺省 1
+        (async () => {
+            let settings = {};
+            try {
+                if (typeof window.getSettings === 'function') {
+                    const result = await window.getSettings();
+                    if (result && typeof result === 'object' && result.settings) {
+                        settings = result.settings;
+                    }
+                }
+            } catch (error) {
+                console.warn('读取界面缩放设置失败:', error);
+            }
+
+            const toolbarScale = settings_ui_scale_normalize(settings.toolbarScale);
+            const sidebarScale = settings_ui_scale_normalize(settings.sidebarScale);
+
+            if (toolbarSlider) toolbarSlider.value = String(toolbarScale);
+            settings_ui_scale_render(toolbarValue, toolbarScale);
+            document.documentElement.style.setProperty('--vs-toolbar-scale', String(toolbarScale));
+
+            if (sidebarSlider) sidebarSlider.value = String(sidebarScale);
+            settings_ui_scale_render(sidebarValue, sidebarScale);
+            document.documentElement.style.setProperty('--vs-sidebar-scale', String(sidebarScale));
+        })();
+    }
+    settings_init_ui_scale();
+
     // 辅助函数：关闭下拉框并归位 portal 元素
     function closeSelect(selectEl) {
         selectEl.classList.remove('open');

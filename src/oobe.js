@@ -17,7 +17,7 @@ const state = {
   frameRateMode: 'adaptive',
   blackboardEnabled: true,
   restoreLastDoc: true,
-  memCleanEnabled: true,
+  memCleanEnabled: false,
   cameraDeviceId: '',
   cameraWidth: null,
   cameraHeight: null,
@@ -708,12 +708,7 @@ async function setupInstalling() {
     } else {
       await invoke('oobe_submit_complete');
     }
-    // 遥测上报：OOBE 完成
-    import('./modules/telemetry/telemetry.js').then(m => {
-      m.reportOnline();
-    }).catch(e => {
-      console.warn('[oobe] telemetry report failed:', e);
-    });
+    // [classroom-camera-edition] 离线版：不做遥测上报
   } catch (err) {
     console.error('Setup failed:', err);
     if (_downloadFilePath) {
@@ -725,14 +720,12 @@ async function setupInstalling() {
 }
 
 async function setupCheckUpdate() {
+  // [classroom-camera-edition] 离线版：跳过在线更新检查（校园网白名单无法联网）
   const statusEl = document.getElementById('updateStatus');
-
-  if (state.updateChecked) {
-    showUpdateResult(state.updateResult);
-  } else {
-    if (statusEl) statusEl.innerHTML = `<div class="spinner"></div><div class="update-text">${_t('oobe.checkingUpdate')}</div>`;
-    _checkForUpdate();
+  if (statusEl) {
+    statusEl.innerHTML = `<div class="update-text">${_t('oobe.checkUpdateDesc') || ''}</div>`;
   }
+  setTimeout(() => { doTransition(9); }, 250);
 }
 
 async function showUpdateResult(result) {

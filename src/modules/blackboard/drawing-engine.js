@@ -19,6 +19,8 @@ import {
     history_init_manager,
     history_validate_undo,
     history_handle_undo,
+    history_validate_redo,
+    history_handle_redo,
     history_handle_state_change,
     DrawCommand,
     ClearCommand,
@@ -324,6 +326,13 @@ export class DrawingEngine {
     async handle_undo() {
         if (history_validate_undo() && !this.is_drawing) {
             await history_handle_undo();
+            await this.coord.render_all_strokes();
+        }
+    }
+
+    async handle_redo() {
+        if (history_validate_redo() && !this.is_drawing) {
+            await history_handle_redo();
             await this.coord.render_all_strokes();
         }
     }

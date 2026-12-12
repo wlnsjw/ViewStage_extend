@@ -57,15 +57,89 @@ struct AppPaths {
     identity_path: std::path::PathBuf,
 }
 
+// ==================== [classroom-camera-edition] 可写目录兜底 ====================
+// Windows 的"受控文件夹访问"（Defender 勒索防护）或组策略会拦截未签名程序写入
+// AppData / 图片 / 桌面。这里用真实写入探针检测，不可写时自动退到便携目录，
+// 保证绿色版在任何机器上都能保存配置与图片。
+
+/// 判断目录是否可写（真实写探针文件，比 metadata 权限判断可靠）
+fn dir_is_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".vs_write_probe");
+    let ok = std::fs::write(&probe, b"ok").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// 兜底根目录候选：exe 同级 ViewStage-data → %PUBLIC%\ViewStage-data → 临时目录
+fn dir_fetch_fallback_roots() -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        roots.push(exe_dir.join("ViewStage-data"));
+    }
+    if let Ok(public) = std::env::var("PUBLIC") {
+        roots.push(std::path::PathBuf::from(public).join("ViewStage-data"));
+    }
+    roots.push(std::env::temp_dir().join("ViewStage-data"));
+    roots
+}
+
+/// 优先返回可写的默认目录，否则依次尝试兜底根目录 + suffix
+fn dir_pick_writable(default: std::path::PathBuf, suffix: &[&str]) -> std::path::PathBuf {
+    if dir_is_writable(&default) {
+        return default;
+    }
+    for mut cand in dir_fetch_fallback_roots() {
+        for s in suffix {
+            cand = cand.join(s);
+        }
+        if dir_is_writable(&cand) {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "[paths] 默认目录不可写（可能被受控文件夹访问拦截），已改用便携目录: {}",
+                    cand.display()
+                );
+            }
+            return cand;
+        }
+    }
+    default
+}
+
+/// [classroom-camera-edition] 解析「所有窗口共用」的 WebView2 数据目录。
+///
+/// 必须显式传给每一个 WebviewWindowBuilder。不传时 Tauri 用默认的
+/// `%LOCALAPPDATA%\<identifier>\EBWebView`，本机安全策略会拦截未签名程序写该
+/// 目录（os error 5）。原来只有「设置」窗口漏传了 data_directory，于是菜单里的
+/// 「设置」点了没反应（后端建窗口失败，错误只打到前端 console）。
+fn webview2_data_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
+    let default_dir = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join("webview2");
+    dir_pick_writable(default_dir, &["webview2"])
+}
+
 impl AppPaths {
     /// 构造所有路径，按需创建目录
     fn new(app: &tauri::AppHandle) -> Result<Self, String> {
-        let config_dir = app.path().app_config_dir()
+        let default_config_dir = app.path().app_config_dir()
             .map_err(|e| format!("Failed to get config dir: {}", e))?;
-        let cache_dir = app.path().app_cache_dir()
+        let default_cache_dir = app.path().app_cache_dir()
             .map_err(|e| format!("Failed to get cache dir: {}", e))?;
         let data_dir = app.path().app_data_dir()
             .map_err(|e| format!("Failed to get data dir: {}", e))?;
+
+        // [classroom-camera-edition] AppData 被受控文件夹访问等策略拦截时，自动改用便携目录
+        let config_dir = dir_pick_writable(default_config_dir, &["config"]);
+        let cache_dir = dir_pick_writable(default_cache_dir, &["cache"]);
 
         Ok(Self {
             log_dir: config_dir.join("log"),
@@ -397,12 +471,13 @@ fn dir_fetch_log(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 /// Tauri IPC 命令：获取图片保存目录 ~/Pictures/ViewStage
+/// [classroom-camera-edition] 图片目录不可写时退到便携目录（exe 同级 ViewStage-data/images）
 #[tauri::command]
 fn dir_fetch_pictures_viewstage() -> Result<String, String> {
     let pictures_dir = dirs::picture_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     
-    let cds_dir = pictures_dir.join("ViewStage");
+    let cds_dir = dir_pick_writable(pictures_dir.join("ViewStage"), &["images"]);
     
     if !cds_dir.exists() {
         std::fs::create_dir_all(&cds_dir)
@@ -956,12 +1031,21 @@ static DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
 #[tauri::command]
 async fn window_show_settings(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::WebviewWindowBuilder;
-    
+
     if let Some(window) = app.get_webview_window("settings") {
+        // 窗口可能是上次创建后hide()掉的，先确保可见再聚焦
+        let _ = window.show();
+        let _ = window.unminimize();
         window.set_focus().map_err(|e| format!("Failed to focus settings window: {}", e))?;
         return Ok(());
     }
-    
+
+    // [classroom-camera-edition] 必须和主窗口共用同一个可写的 WebView2 数据目录。
+    // 漏掉 data_directory 时，本机策略会让 build() 直接失败（os error 5），
+    // 用户侧表现就是「点设置没反应」。
+    let wv2_dir = webview2_data_dir(&app);
+    log::info!("[设置窗口] WebView2 数据目录: {}", wv2_dir.display());
+
     let window = WebviewWindowBuilder::new(
         &app,
         "settings",
@@ -973,12 +1057,22 @@ async fn window_show_settings(app: tauri::AppHandle) -> Result<(), String> {
     .decorations(false)
     .always_on_top(true)
     .center()
+    .data_directory(wv2_dir)
     .build()
-    .map_err(|e| format!("Failed to create settings window: {}", e))?;
+    .map_err(|e| {
+        let msg = format!("创建设置窗口失败: {}", e);
+        log::error!("[设置窗口] {}", msg);
+        msg
+    })?;
 
     register_webview_permission_handler(window.as_ref());
-    
-    window.set_focus().map_err(|e| format!("Failed to focus new settings window: {}", e))?;
+
+    let _ = window.show();
+    window.set_focus().map_err(|e| {
+        let msg = format!("Failed to focus new settings window: {}", e);
+        log::error!("[设置窗口] {}", msg);
+        msg
+    })?;
 
     Ok(())
 }
@@ -1369,6 +1463,9 @@ fn config_fetch_default() -> serde_json::Value {
         "dprMax": 4,
         "dprStep": 0.5,
         "canvasFill2x": false,
+        // [classroom-camera-edition] 个性化界面缩放：底部工具栏 / 侧边栏缩略图
+        "toolbarScale": 1.0,
+        "sidebarScale": 1.0,
         "penSizePresets": [2, 5, 10, 15, 21],
         "penColors": [
             {"r": 52, "g": 152, "b": 219},
@@ -1402,7 +1499,10 @@ fn config_fetch_default() -> serde_json::Value {
         },
         "blurEnabled": false,
         "pinchZoomV2": true,
-        "pinchZoomV2Migrated": false
+        "pinchZoomV2Migrated": false,
+        // [classroom-camera-edition] 离线优先：遥测/手机互联默认关闭
+        "telemetryEnabled": false,
+        "phoneServerEnabled": false
     })
 }
 
@@ -1502,6 +1602,9 @@ fn config_sanitize_value(key: &str, value: &serde_json::Value) -> bool {
         }
         "penWidth" | "eraserSize" => {
             value.as_f64().is_some_and(|n| n >= 0.5 && n <= 500.0)
+        }
+        "toolbarScale" | "sidebarScale" => {
+            value.as_f64().is_some_and(|n| n >= 0.5 && n <= 2.0)
         }
         "maxScaleImage" => {
             value.as_f64().is_some_and(|n| n >= 1.0 && n <= 20.0)
@@ -3687,141 +3790,181 @@ fn dirs_data_dir() -> Option<std::path::PathBuf> {
 
 
 
-// ==================== 内存清理子进程（memreduct.exe） ====================
+// ==================== 内置内存清理（不依赖 memreduct 子进程） ====================
+//
+// 原版靠 memreduct-viewstage.exe 这个 C++ 旁挂程序清理，需要 VS2022 工具链，
+// 还要建计划任务提权。教室版改成直接调 Windows 原生 API：
+//   - 提权：SeProfileSingleProcessPrivilege（管理员运行时才有）
+//   - 清理：NtSetSystemInformation(SystemMemoryListInformation) 逐项把可回收区域标记为可丢弃
+//   - 自身：EmptyWorkingSet 把本进程工作集还给系统
+// 好处：不额外带 exe、不弹 UAC；非管理员时只跳过系统级部分，本进程内存照常回收。
 
-/// 查找 memreduct.exe 路径
+/// 可清理的内存区域（掩码位与设置界面复选框一一对应）
 #[cfg(target_os = "windows")]
-fn find_memreduct_exe() -> Result<std::path::PathBuf, String> {
-    let names = ["memreduct-viewstage.exe"];
+const MEMCLEAN_REGION_ALL: u32 = 0x7f;
 
-    // 优先查找同级目录（生产环境）
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(parent) = exe_path.parent() {
-            for name in &names {
-                let candidate = parent.join(name);
-                if candidate.exists() {
-                    log::info!("memreduct: 找到子进程: {}", candidate.display());
-                    return Ok(candidate);
-                }
-            }
+/// 提权只尝试一次
+#[cfg(target_os = "windows")]
+static MEMCLEAN_PRIV_ONCE: std::sync::Once = std::sync::Once::new();
+
+#[cfg(target_os = "windows")]
+fn memclean_enable_privilege() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return false;
         }
+
+        let mut luid: LUID = std::mem::zeroed();
+        let name: Vec<u16> = "SeProfileSingleProcessPrivilege\0".encode_utf16().collect();
+        let found = LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) != 0;
+
+        let mut ok = false;
+        if found {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            ok = AdjustTokenPrivileges(
+                token,
+                0,
+                &tp,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(0);
+        }
+
+        CloseHandle(token);
+        ok
+    }
+}
+
+/// ntdll!NtSetSystemInformation 的简化签名
+#[cfg(target_os = "windows")]
+type NtSetSystemInformationFn = unsafe extern "system" fn(u32, *mut std::ffi::c_void, u32) -> i32;
+
+#[cfg(target_os = "windows")]
+unsafe fn memclean_resolve_ntsetinformation() -> Option<NtSetSystemInformationFn> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    let module = GetModuleHandleW(name.as_ptr());
+    if module.is_null() {
+        return None;
+    }
+    let fname = b"NtSetSystemInformation\0";
+    // windows-sys 0.59 的 GetProcAddress 直接返回 Option<fn()>
+    let addr = GetProcAddress(module, fname.as_ptr())?;
+    Some(std::mem::transmute::<
+        unsafe extern "system" fn() -> isize,
+        NtSetSystemInformationFn,
+    >(addr))
+}
+
+/// 把系统内存列表（待命列表 / 已修改列表等）标记为可丢弃
+#[cfg(target_os = "windows")]
+fn memclean_purge_list(command: u32) -> bool {
+    // SystemMemoryListInformation 的信息类别在 windows-sys 里没有常量，用通用值 0x50
+    const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 0x50;
+
+    #[repr(C)]
+    struct SystemMemoryListInformation {
+        command: u32,
+        argument: u32,
     }
 
-    // 开发环境：查找项目 memreduct 构建输出
-    let dev_paths = [
-        "memreduct/bin/64/memreduct-viewstage.exe",
-        "memreduct/bin/x64/Release/memreduct-viewstage.exe",
-        "memreduct/bin/Release/memreduct-viewstage.exe",
-        "memreduct/bin/x64/Debug/memreduct-viewstage.exe",
-        "memreduct/bin/Debug/memreduct-viewstage.exe",
+    let mut info = SystemMemoryListInformation {
+        command,
+        argument: 0,
+    };
+
+    unsafe {
+        let Some(proc) = memclean_resolve_ntsetinformation() else {
+            return false;
+        };
+        let status = proc(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            &mut info as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<SystemMemoryListInformation>() as u32,
+        );
+        // NTSTATUS >= 0 视为成功（STATUS_SUCCESS 或信息级状态）
+        status >= 0
+    }
+}
+
+/// 把本进程工作集还给系统（教室场景下主程序占的内存最多）
+#[cfg(target_os = "windows")]
+fn memclean_trim_own_working_set() {
+    use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// 按掩码清理内存，返回成功项数。
+#[cfg(target_os = "windows")]
+fn memclean_perform(mask: u32) -> u32 {
+    MEMCLEAN_PRIV_ONCE.call_once(|| {
+        if memclean_enable_privilege() {
+            log::info!("memclean: 已获取 SeProfileSingleProcessPrivilege");
+        } else {
+            log::info!("memclean: 未获取特权（非管理员），系统级区域可能被跳过");
+        }
+    });
+
+    let effective = mask & MEMCLEAN_REGION_ALL;
+    let plan: &[(u32, u32, &str)] = &[
+        (0x08, 1, "待命列表"),
+        (0x10, 2, "已修改列表"),
+        (0x04, 3, "优先级 0 待命列表"),
+        (0x02, 4, "系统文件缓存"),
+        (0x40, 5, "注册表缓存"),
+        (0x01, 6, "工作集"),
+        (0x20, 7, "合并内存列表"),
     ];
-    // 尝试 CWD 下的路径
-    if let Ok(cwd) = std::env::current_dir() {
-        for rel in &dev_paths {
-            let candidate = cwd.join(rel);
-            if candidate.exists() {
-                log::info!("memreduct: 找到子进程: {}", candidate.display());
-                return Ok(candidate);
-            }
-            // CWD 可能是 src-tauri，尝试父目录
-            if let Some(parent) = cwd.parent() {
-                let candidate2 = parent.join(rel);
-                if candidate2.exists() {
-                    log::info!("memreduct: 找到子进程: {}", candidate2.display());
-                    return Ok(candidate2);
-                }
-            }
+
+    let mut done = 0u32;
+    for (bit, cmd, label) in plan {
+        if effective & bit == 0 {
+            continue;
         }
-    }
-    // 也尝试直接相对路径（备用）
-    for rel in &dev_paths {
-        let candidate = std::path::PathBuf::from(rel);
-        if candidate.exists() {
-            log::info!("memreduct: 找到子进程: {}", candidate.canonicalize().unwrap_or(candidate.clone()).display());
-            return Ok(candidate);
+        if memclean_purge_list(*cmd) {
+            done += 1;
+            log::info!("memclean: 已清理 {}", label);
+        } else {
+            log::debug!("memclean: 跳过 {}（权限不足或系统不支持）", label);
         }
     }
 
-    log::error!("memreduct: 找不到子进程");
-    Err("找不到 memreduct-viewstage.exe，请确保子进程已构建".to_string())
-}
-
-/// 运行 memreduct 子进程并等待完成
-#[cfg(target_os = "windows")]
-fn run_memreduct(args: &[&str]) -> Result<(), String> {
-    use std::process::{Command, Stdio};
-
-    let exe = find_memreduct_exe()?;
-
-    log::info!("memreduct: 执行 {:?} {:?}", exe.file_name().unwrap_or_default(), args);
-
-    let status = Command::new(&exe)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            log::error!("memreduct: 启动失败: {}", e);
-            format!("启动 memreduct 失败: {}", e)
-        })?
-        .wait()
-        .map_err(|e| {
-            log::error!("memreduct: 等待失败: {}", e);
-            format!("等待 memreduct 失败: {}", e)
-        })?;
-
-    if status.success() {
-        log::info!("memreduct: 执行成功 {:?}", args);
-        Ok(())
-    } else {
-        let code = status.code().unwrap_or(-1);
-        log::error!("memreduct: 退出码 {} {:?}", code, args);
-        Err(format!("memreduct 退出码 {}", code))
-    }
-}
-
-/// IPC 命令：立刻清理内存
-/// mask 可选，0 或 None 使用默认值 / 配置文件中的 ReductMask2
-#[cfg(target_os = "windows")]
-#[tauri::command]
-async fn memreduct_clean_now(mask: Option<u32>) -> Result<(), String> {
-    match mask {
-        Some(0) | None => run_memreduct(&["--clean"]),
-        Some(m) => run_memreduct(&[&format!("--clean:{}", m)]),
-    }
-}
-
-/// IPC 命令：设置跳过 UAC（创建计划任务）
-#[cfg(target_os = "windows")]
-#[tauri::command]
-async fn memreduct_setup() -> Result<(), String> {
-    run_memreduct(&["--skipuac"])
-}
-
-/// IPC 命令：卸载跳过 UAC 计划任务
-#[cfg(target_os = "windows")]
-#[tauri::command]
-async fn memreduct_uninstall() -> Result<(), String> {
-    run_memreduct(&["--uninstall"])
-}
-
-/// IPC 命令：检查计划任务是否已安装
-#[cfg(target_os = "windows")]
-#[tauri::command]
-async fn memreduct_check_skipuac() -> bool {
-    match run_memreduct_raw(&["--check-skipuac"]) {
-        Ok(exit_code) => exit_code == 0,
-        Err(_) => false,
-    }
+    // 无论系统级是否成功，都修剪一下自身工作集
+    memclean_trim_own_working_set();
+    done
 }
 
 /// IPC 命令：获取当前内存使用率（0-100）
 #[cfg(target_os = "windows")]
 #[tauri::command]
 fn memreduct_get_usage() -> u32 {
-    use windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx;
-    use windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX;
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     unsafe {
         let mut mem = std::mem::zeroed::<MEMORYSTATUSEX>();
         mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -3830,6 +3973,51 @@ fn memreduct_get_usage() -> u32 {
         }
     }
     0
+}
+
+/// IPC 命令：立刻清理内存
+#[cfg(target_os = "windows")]
+#[tauri::command]
+async fn memreduct_clean_now(mask: Option<u32>) -> Result<(), String> {
+    let m = match mask {
+        Some(0) | None => MEMCLEAN_REGION_ALL,
+        Some(v) => v,
+    };
+    let done = tokio::task::spawn_blocking(move || memclean_perform(m))
+        .await
+        .map_err(|e| format!("内存清理任务失败: {}", e))?;
+    log::info!("memclean: 完成，成功清理 {} 项", done);
+    Ok(())
+}
+
+/// IPC 命令：设置跳过 UAC。内置实现不需要计划任务，直接视为已就绪。
+#[cfg(target_os = "windows")]
+#[tauri::command]
+async fn memreduct_setup() -> Result<(), String> {
+    log::info!("memclean: 内置清理无需计划任务，跳过 UAC 设置");
+    Ok(())
+}
+
+/// IPC 命令：卸载旧的跳过 UAC 计划任务（清理历史版本残留）
+#[cfg(target_os = "windows")]
+#[tauri::command]
+async fn memreduct_uninstall() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    for name in &["ViewStage_MemClean", "memreduct-viewstageTask"] {
+        let _ = Command::new("schtasks")
+            .args(["/delete", "/f", "/tn", name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    Ok(())
+}
+
+/// IPC 命令：检查计划任务是否已安装。内置清理恒为就绪。
+#[cfg(target_os = "windows")]
+#[tauri::command]
+fn memreduct_check_skipuac() -> bool {
+    true
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -3850,49 +4038,7 @@ async fn memreduct_uninstall() -> Result<(), String> { Err("仅支持 Windows".i
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-async fn memreduct_check_skipuac() -> bool { false }
-
-/// 运行 memreduct 子进程并获取退出码（不映射为 Result）
-#[cfg(target_os = "windows")]
-fn run_memreduct_raw(args: &[&str]) -> Result<i32, String> {
-    use std::process::{Command, Stdio};
-
-    let exe = find_memreduct_exe()?;
-
-    log::info!("memreduct: 执行 {:?} {:?}", exe.file_name().unwrap_or_default(), args);
-
-    let status = Command::new(&exe)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            log::error!("memreduct: 启动失败: {}", e);
-            format!("启动 memreduct 失败: {}", e)
-        })?
-        .wait()
-        .map_err(|e| {
-            log::error!("memreduct: 等待失败: {}", e);
-            format!("等待 memreduct 失败: {}", e)
-        })?;
-
-    let code = status.code().unwrap_or(-1);
-    log::info!("memreduct: 退出码 {} {:?}", code, args);
-
-    Ok(code)
-}
-
-/// 非 Windows 平台空实现
-#[cfg(not(target_os = "windows"))]
-fn run_memreduct(_args: &[&str]) -> Result<(), String> {
-    Err("内存清理仅在 Windows 上可用".to_string())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn run_memreduct_raw(_args: &[&str]) -> Result<i32, String> {
-    Err("内存清理仅在 Windows 上可用".to_string())
-}
+fn memreduct_check_skipuac() -> bool { false }
 
 // ==================== 展台灯控制命令 ====================
 
@@ -3987,10 +4133,25 @@ pub fn app_init_run() {
     use simplelog::{CombinedLogger, WriteLogger, LevelFilter, Config, TermLogger, TerminalMode, ColorChoice};
     use std::fs::File;
     
-    let config_dir = dirs::config_dir()
+    // [classroom-camera-edition] WebView2 用户数据目录兜底：
+    // LOCALAPPDATA 被"受控文件夹访问"等策略拦截时，WebView2 会启动失败（os error 5），
+    // 这里预先探测并改用便携目录。
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        let default_wv2 = dirs::data_local_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("SECTL.ViewStage");
+        if !dir_is_writable(&default_wv2) {
+            let fallback = dir_pick_writable(default_wv2, &["webview2"]);
+            eprintln!("[webview2] 使用便携数据目录: {}", fallback.display());
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", fallback);
+        }
+    }
+
+    let default_log_dir = dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("SECTL.ViewStage");
-    let log_dir = config_dir.join("log");
+        .join("SECTL.ViewStage")
+        .join("log");
+    let log_dir = dir_pick_writable(default_log_dir, &["log"]);
     
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
         eprintln!("无法创建日志目录: {}", e);
@@ -4023,6 +4184,31 @@ pub fn app_init_run() {
             }
         }))
         .setup(|app| {
+            // [classroom-camera-edition] 手动创建 tauri.conf.json 里的窗口，
+            // 显式指定 WebView2 数据目录：Windows「受控文件夹访问」会拦截未签名程序
+            // 写入默认的 %LOCALAPPDATA%\\...\\EBWebView，导致 os error 5 启动失败。
+            let wv2_dir = webview2_data_dir(app.handle());
+            log::info!("[窗口] WebView2 数据目录: {}", wv2_dir.display());
+            let window_configs: Vec<tauri::utils::config::WindowConfig> =
+                app.config().app.windows.iter().cloned().collect();
+            for cfg in &window_configs {
+                if app.get_webview_window(&cfg.label).is_some() {
+                    continue;
+                }
+                match tauri::WebviewWindowBuilder::from_config(app.handle(), cfg) {
+                    Ok(builder) => {
+                        if let Err(e) = builder.data_directory(wv2_dir.clone()).build() {
+                            log::error!("创建窗口 {} 失败: {}", cfg.label, e);
+                            return Err(format!("创建窗口 {} 失败: {}", cfg.label, e).into());
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("读取窗口配置 {} 失败: {}", cfg.label, e);
+                        return Err(format!("读取窗口配置 {} 失败: {}", cfg.label, e).into());
+                    }
+                }
+            }
+
             let window = match app.get_webview_window("main") {
                 Some(w) => w,
                 None => {
@@ -4034,14 +4220,15 @@ pub fn app_init_run() {
             let _ = window.set_decorations(false);
             register_webview_permission_handler(window.as_ref());
             
-            let config_dir = match app.path().app_config_dir() {
-                Ok(d) => d,
+            // [classroom-camera-edition] 用 AppPaths（含可写目录兜底）判断配置文件位置，
+            // 保证「是否首次运行」与前端读到的是同一份配置。
+            let config_path = match AppPaths::new(app.handle()) {
+                Ok(paths) => paths.config_path.clone(),
                 Err(e) => {
                     log::error!("启动失败: 无法获取配置目录: {}", e);
                     return Err(format!("无法获取配置目录: {}", e).into());
                 }
             };
-            let config_path = config_dir.join("config.json");
             
             let is_first_run = !config_path.exists();
             
@@ -4062,6 +4249,7 @@ pub fn app_init_run() {
                 .resizable(false)
                 .decorations(false)
                 .center()
+                .data_directory(wv2_dir.clone())
                 .build() {
                     Ok(w) => w,
                     Err(e) => {

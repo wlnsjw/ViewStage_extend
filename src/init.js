@@ -2,7 +2,7 @@
  * 应用初始化流程 - DOM 构建、画布设置、摄像头初始化、事件绑定
  */
 import ThemeManager from './themes/theme.js';
-import { history_init_manager, history_validate_undo } from './modules/history.js';
+import { history_init_manager, history_validate_undo, history_validate_redo } from './modules/history.js';
 import './modules/canvas/tile-renderer.js';
 console.log('[init] module loaded, readyState:', document.readyState);
 
@@ -65,6 +65,10 @@ function dom_init_all() {
     dom.btnComment = document.getElementById('btnComment');
     dom.btnEraser = document.getElementById('btnEraser');
     dom.btnUndo = document.getElementById('btnUndo');
+    dom.btnRedo = document.getElementById('btnRedo');
+    dom.btnRegionErase = document.getElementById('btnRegionErase');
+    dom.btnSwitchCamera = document.getElementById('btnSwitchCamera');
+    dom.btnExport = document.getElementById('btnExport');
     dom.btnPhoto = document.getElementById('btnPhoto');
     dom.btnLight = document.getElementById('btnLight');
     dom.btnSettings = document.getElementById('btnSettings');
@@ -87,6 +91,7 @@ function dom_init_all() {
     dom.drBtnComment = document.getElementById('drBtnComment');
     dom.drBtnEraser = document.getElementById('drBtnEraser');
     dom.drBtnUndo = document.getElementById('drBtnUndo');
+    dom.drBtnRedo = document.getElementById('drBtnRedo');
     dom.drBtnClose = document.getElementById('drBtnClose');
     dom.drToolGroup = document.getElementById('drToolGroup');
 
@@ -192,6 +197,11 @@ async function settings_load_camera_config() {
                 DRAW_CONFIG.canvasFill2x = settings.canvasFill2x === true;
             }
 
+            // 应用个性化界面缩放（底部工具栏 / 侧边栏缩略图大小）
+            if (typeof window.main_apply_ui_scale === 'function') {
+                window.main_apply_ui_scale(settings);
+            }
+
             if (settings.dprLimit !== undefined) {
                 DRAW_CONFIG.dprLimit = Number(settings.dprLimit) || 2;
                 DRAW_CONFIG.baseDpr = window.devicePixelRatio || 1;
@@ -232,6 +242,11 @@ async function settings_load_camera_config() {
                     return typeof color === 'string' ? color : '#000000';
                 });
                 window.main_update_color_buttons();
+            }
+
+            // 恢复上次使用的自定义画笔颜色（任意颜色调色盘）
+            if (settings.penLastCustomColor && typeof window.main_restore_custom_color === 'function') {
+                window.main_restore_custom_color(settings.penLastCustomColor);
             }
             if (settings.penSizePresets && Array.isArray(settings.penSizePresets)) {
                 DRAW_CONFIG.penSizePresets = settings.penSizePresets
@@ -348,9 +363,10 @@ async function draw_save_snapshot() {
     await window.main_submit_stroke();
 }
 
-// 根据可撤销状态更新撤销按钮
+// 根据可撤销/可恢复状态更新撤销与恢复按钮
 function history_update_button_status() {
-    window.dom.btnUndo.disabled = !history_validate_undo();
+    if (window.dom.btnUndo) window.dom.btnUndo.disabled = !history_validate_undo();
+    if (window.dom.btnRedo) window.dom.btnRedo.disabled = !history_validate_redo();
 }
 
 /**
@@ -425,6 +441,8 @@ async function main_init_all() {
                 history_update_button_status();
             }
         });
+        // 初始化时同步一次撤销/恢复按钮的可用状态
+        history_update_button_status();
         console.log(`[init] history_init_manager done in ${(performance.now() - t_history).toFixed(0)}ms`);
 
         app_emit_splash_progress(2, '正在绑定事件...');

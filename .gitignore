@@ -60,3 +60,8 @@ memreduct/*.suo
 
 # Documentation
 docs/
+
+# 发布产物（自行编译或从 Release 下载）
+/ViewStage.exe
+/WebView2Loader.dll
+/ViewStage-data/

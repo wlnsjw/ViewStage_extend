@@ -536,7 +536,7 @@ body {
 /* ===== 工具栏 ===== */
 .toolbar {
     position: absolute;
-    bottom: 10px;
+    bottom: calc(10px * var(--vs-toolbar-scale));
     left: 0;
     right: 0;
     padding: 0 10px;
@@ -552,8 +552,8 @@ body {
 .toolbar-right {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
-    padding: 6px 10px;
+    gap: calc(2px * var(--vs-toolbar-scale));
+    padding: calc(6px * var(--vs-toolbar-scale)) calc(10px * var(--vs-toolbar-scale));
     background: var(--color-canvas);
     border-radius: var(--rounded-lg);
     border: 1px solid var(--color-hairline);
@@ -564,7 +564,7 @@ body {
 }
 
 .toolbar-center.compact {
-    padding: 6px 8px;
+    padding: calc(6px * var(--vs-toolbar-scale)) calc(8px * var(--vs-toolbar-scale));
 }
 
 .toolbar-center.compact .toolbar-separator {
@@ -598,9 +598,9 @@ body {
 
 .toolbar-separator {
     width: 1px;
-    height: 24px;
+    height: calc(24px * var(--vs-toolbar-scale));
     background: var(--color-hairline);
-    margin: 0 6px;
+    margin: 0 calc(6px * var(--vs-toolbar-scale));
     border-radius: 1px;
 }
 
@@ -608,20 +608,20 @@ body {
     background: transparent;
     border: 1px solid transparent;
     color: var(--color-body);
-    padding: 8px;
+    padding: calc(8px * var(--vs-toolbar-scale));
     border-radius: var(--rounded-sm);
     cursor: pointer;
-    font-size: 11px;
+    font-size: calc(11px * var(--vs-toolbar-scale));
     font-weight: 500;
     transition: all 0.15s ease;
-    min-height: 40px;
-    min-width: 40px;
+    min-height: calc(40px * var(--vs-toolbar-scale));
+    min-width: calc(40px * var(--vs-toolbar-scale));
     touch-action: manipulation;
     user-select: none;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
+    gap: calc(4px * var(--vs-toolbar-scale));
     position: relative;
     overflow: hidden;
 }
@@ -641,15 +641,15 @@ body {
 }
 
 .toolbar-btn svg {
-    width: 18px;
-    height: 18px;
+    width: calc(18px * var(--vs-toolbar-scale));
+    height: calc(18px * var(--vs-toolbar-scale));
     flex-shrink: 0;
     transition: all 0.15s ease;
 }
 
 .toolbar-btn img {
-    width: 18px;
-    height: 18px;
+    width: calc(18px * var(--vs-toolbar-scale));
+    height: calc(18px * var(--vs-toolbar-scale));
     filter: invert(1) !important;
 }
 
@@ -666,13 +666,13 @@ body {
 }
 
 :is(.toolbar, .bb-toolbar).hide-text .toolbar-btn {
-    min-height: 36px;
-    min-width: 36px;
-    padding: 8px;
+    min-height: calc(36px * var(--vs-toolbar-scale));
+    min-width: calc(36px * var(--vs-toolbar-scale));
+    padding: calc(8px * var(--vs-toolbar-scale));
 }
 
 :is(.toolbar, .bb-toolbar).hide-text .dr-page-indicator {
-    min-height: 36px;
+    min-height: calc(36px * var(--vs-toolbar-scale));
 }
 
 /* ===== 侧边栏 ===== */
@@ -689,7 +689,7 @@ body {
     box-shadow: var(--shadow-md);
     flex: none;
     transition: all 0.2s ease;
-    width: 270px;
+    width: calc(270px * var(--vs-sidebar-scale));
     height: calc(100vh - 80px);
     max-height: calc(100vh - 80px);
     overflow-y: auto;
@@ -702,7 +702,7 @@ body {
 }
 
 .sidebar.file-sidebar {
-    width: 270px;
+    width: calc(270px * var(--vs-sidebar-scale));
     overflow-x: hidden;
 }
 
@@ -796,7 +796,7 @@ body {
 
 .sidebar-image-item.active {
     border-color: var(--color-brand-accent);
-    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.3);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.42), 0 6px 16px rgba(59, 130, 246, 0.26);
 }
 
 .sidebar-thumbnail {
@@ -1028,8 +1028,8 @@ body {
 
 .pen-color-buttons {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    grid-template-rows: repeat(3, 1fr);
+    grid-template-columns: repeat(8, 1fr);
+    grid-template-rows: repeat(2, 1fr);
     gap: 6px;
     justify-items: center;
 }
@@ -1066,6 +1066,44 @@ body {
 .pen-color-btn.dark-color.active,
 .pen-color-btn.light-color.active {
     border: 2px solid var(--color-primary);
+}
+
+/* ===== 自定义调色板（任意颜色） ===== */
+.pen-color-custom {
+    background: conic-gradient(#ef4444, #f59e0b, #eab308, #22c55e, #06b6d4, #3b82f6, #a855f7, #ec4899, #ef4444);
+    position: relative;
+    overflow: hidden;
+    display: inline-block;
+    box-sizing: border-box;
+}
+
+.pen-color-custom::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: radial-gradient(circle, var(--pen-custom-color, var(--color-canvas)) 40%, transparent 42%);
+    pointer-events: none;
+}
+
+.pen-color-custom.active {
+    border: 2px solid var(--color-primary);
+    box-shadow: 0 0 0 2px var(--color-canvas);
+}
+
+/* 原生取色器透明铺满自定义色块：点色块即弹出系统调色盘 */
+.pen-color-picker {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    opacity: 0;
+    cursor: pointer;
+    -webkit-appearance: none;
+    appearance: none;
 }
 
 /* ===== 设置面板 ===== */

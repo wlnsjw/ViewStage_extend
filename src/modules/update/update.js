@@ -29,10 +29,18 @@ export function findAsset(release, platform) {
 }
 
 export async function checkForUpdate() {
-  const { invoke } = window.__TAURI__.core;
-  const currentVersion = await invoke('app_fetch_version');
-  const result = await invoke('update_fetch_check');
-  return { currentVersion, result };
+  // [classroom-camera-edition] 离线版：不访问任何更新服务器（校园网为白名单），
+  // 直接返回"已是最新"，避免界面卡在联网超时上。
+  let currentVersion = '';
+  try {
+    if (window.__TAURI__?.core?.invoke) {
+      currentVersion = await window.__TAURI__.core.invoke('app_fetch_version');
+    }
+  } catch (_) { /* ignore */ }
+  return {
+    currentVersion,
+    result: { has_update: false, offline: true, release: null, current_release: null },
+  };
 }
 
 export async function startDownload(release, platform, mirrorUrl = '') {

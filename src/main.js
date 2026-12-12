@@ -13,6 +13,8 @@ import {
     SnapshotCommand,
     history_validate_undo,
     history_handle_undo,
+    history_validate_redo,
+    history_handle_redo,
     history_delete_all,
     history_validate_compact,
     history_fetch_undo_stack,
@@ -26,6 +28,7 @@ import { CameraManager, camera_format_blob_to_data_url } from './modules/camera/
 import { resetContextState, updateContextState } from './modules/canvas/context-state.js';
 import { renderStrokesToContext, getPenEffectMode } from './modules/canvas/stroke-renderer.js';
 import { createHistoryCompactor } from './modules/canvas/history-compactor.js';
+import { build_lasso_erase_stroke, polygon_area } from './modules/canvas/region-erase.js';
 
 // === 全局变量 ===
 let last_canvas_transform = { x: null, y: null, scale: null };
@@ -290,6 +293,45 @@ function main_fetch_safe_scale() {
     return Math.max(0.001, state.scale || 1);
 }
 window.main_fetch_safe_scale = main_fetch_safe_scale;
+
+// ===== 屏幕坐标 → 画布坐标（精确版）=====
+//
+// canvas-wrapper 带 transform: translate(canvasX, canvasY) scale(s)，transform-origin: 0 0。
+// 所以 wrapper 的屏幕矩形 = 容器矩形 + (canvasX, canvasY)，边长 = 画布逻辑尺寸 × s。
+// 画布坐标 c 与屏幕 x 的精确关系是 x = containerLeft + canvasX + c * s，
+// 即 c = (x - containerLeft - canvasX) / s。
+//
+// 旧写法用 getBoundingClientRect().left 当原点：wrapper 往往比容器还大（2 倍画布），
+// 溢出容器的部分会被裁切，Chrome 对溢出部分的 client rect 只做圆整近似，
+// 于是"预览图标偏了、实际擦除位置却是对的"；而且它再除以一次 s，
+// 相当于对缩放换算两次，缩放不是 1 时笔迹也会偏。
+function main_get_input_container_rect() {
+    const container = dom.canvasContainer || (dom.canvasWrapper && dom.canvasWrapper.parentElement);
+    if (container) return container.getBoundingClientRect();
+    return { left: 0, top: 0, width: DRAW_CONFIG.screenW, height: DRAW_CONFIG.screenH };
+}
+window.main_get_input_container_rect = main_get_input_container_rect;
+
+/** 屏幕坐标 → 画布逻辑坐标（批注坐标系） */
+function main_client_to_canvas(clientX, clientY) {
+    const rect = main_get_input_container_rect();
+    const s = main_fetch_safe_scale();
+    return {
+        x: (clientX - rect.left - state.canvasX) / s,
+        y: (clientY - rect.top - state.canvasY) / s,
+    };
+}
+window.main_client_to_canvas = main_client_to_canvas;
+
+/** 屏幕坐标 → canvas-wrapper 用户坐标（叠加层组件用，缩放由 wrapper 自己承担） */
+function main_client_to_wrapper_local(clientX, clientY) {
+    const rect = main_get_input_container_rect();
+    return {
+        x: clientX - rect.left - state.canvasX,
+        y: clientY - rect.top - state.canvasY,
+    };
+}
+window.main_client_to_wrapper_local = main_client_to_wrapper_local;
 
 // === 钢笔笔锋效果管理器 ===
 // 使用曲面细分算法，根据速度和压感动态调整线宽
@@ -657,6 +699,7 @@ let state = {
     currentImage: null,
     imageList: [],
     currentImageIndex: -1,
+    currentImageRotation: 0,
     fileList: [],
     currentFolderIndex: -1,
     currentFolderPageIndex: -1,
@@ -892,13 +935,15 @@ const cameraManager = new CameraManager({
     resetSourceId: () => { currentSourceId = null; },
     showErrorDialog: (t, d) => main_show_error_dialog(t, d),
     showSidebarIfHidden: () => main_show_sidebar_if_hidden(),
-    saveImageToList: (img, name, filter) => main_save_image_to_list_no_highlight(img, name, filter),
+    saveImageToList: (img, name, filter, rotation) => main_save_image_to_list_no_highlight(img, name, filter, rotation),
     updateSidebarContent: () => main_update_sidebar_content(),
     updateCanvasBgColor: (c) => main_update_canvas_bg_color(c),
     updateCanvasTransform: () => main_update_canvas_transform(),
     updateMoveBound: () => main_update_move_bound(),
     updateCanvasPosition: () => main_update_canvas_position(),
     updatePhotoButtonState: () => cameraManager.updatePhotoButtonState(),
+    saveDefaultCamera: (deviceId) => main_save_default_camera(deviceId),
+    showToast: (text, duration) => main_show_toast(text, duration),
 });
 window.cameraManager = cameraManager;
 
@@ -1082,6 +1127,9 @@ function main_setup_pdf_file_open() {
     listen('settings-changed', (event) => {
         const settings = event.payload;
         console.log('收到设置更改通知:', settings);
+
+        // 工具栏 / 侧边栏大小改了要立刻生效，不必重开窗口
+        main_apply_ui_scale(settings);
         
         let needRestartCamera = false;
         
@@ -1096,6 +1144,14 @@ function main_setup_pdf_file_open() {
             state.cameraHeight = settings.cameraHeight;
             console.log('摄像头分辨率已更改:', settings.cameraWidth, 'x', settings.cameraHeight);
             needRestartCamera = true;
+        }
+
+        if (settings.defaultRotation !== undefined && settings.defaultRotation !== null) {
+            const deg = Number(settings.defaultRotation);
+            if (!Number.isNaN(deg) && Math.abs(deg - (state.cameraRotation || 0)) > 0.01) {
+                main_set_camera_rotation(deg, false);
+                console.log('默认旋转角度已更改:', deg);
+            }
         }
         
         if (settings.dynamicDprEnabled !== undefined) {
@@ -1135,6 +1191,11 @@ function main_setup_pdf_file_open() {
             });
             main_update_color_buttons();
             console.log('画笔颜色已更改:', DRAW_CONFIG.penColors);
+        }
+
+        // 恢复上次用的自定义颜色
+        if (settings.penLastCustomColor) {
+            main_restore_custom_color(settings.penLastCustomColor);
         }
         
         if (settings.penWidth !== undefined) {
@@ -1224,13 +1285,17 @@ function main_setup_pdf_file_open() {
             window.perfMonitor.perf_monitor_set_interval(settings.perfMonitorInterval);
         }
 
-        if (needRestartCamera && state.isCameraOpen) {
-            console.log('摄像头设置已更改，重新初始化摄像头...');
-            main_update_camera_state(false).then(() => {
-                setTimeout(() => {
-                    main_update_camera_state(true);
-                }, 300);
-            });
+        if (needRestartCamera) {
+            // 摄像头设备 / 分辨率变了：常开的闲置流也作废，下次重新初始化
+            cameraManager.invalidate_reserved_stream();
+            if (state.isCameraOpen) {
+                console.log('摄像头设置已更改，重新初始化摄像头...');
+                main_update_camera_state(false, { keepAlive: false }).then(() => {
+                    setTimeout(() => {
+                        main_update_camera_state(true);
+                    }, 300);
+                });
+            }
         }
     }).catch(err => {
         console.error('settings-changed 事件监听失败:', err);
@@ -1747,7 +1812,9 @@ function main_setup_gesture_system() {
         // 缩放中不处理任何状态切换（手掌检测/绘制），直到手势结束重置
         if (state.isScaling) return;
 
-        state.drawCanvasRect = dom.canvasWrapper.getBoundingClientRect();
+        // 只缓存手势开始时"容器"的矩形；画布平移/缩放每帧都在变，
+        // 必须实时读取 state.canvasX/canvasY/scale（见 main_client_to_canvas）
+        state.drawCanvasRect = main_get_input_container_rect();
         state.currentPressure = ev.originEvent?.pressure || 0.5;
 
         // PointerEvent 路径：通过触点宽高检测手掌（单个触点面积大 → 手掌）
@@ -1802,14 +1869,22 @@ function main_setup_gesture_system() {
             }
         }
 
+        // 圈选擦除模式：随手画一条闭合曲线（单指）
+        if (state.drawMode === 'region' && !state.isScaling && input.activeCount < 2) {
+            main_hide_pen_control_panel();
+            main_lasso_erase_begin(ev.position.x, ev.position.y);
+            return;
+        }
+
         // 绘制模式（comment / eraser）
         if (state.drawMode !== 'move' && !state.isScaling) {
             main_hide_pen_control_panel();
             state.isDrawing = true;
             main_start_drawing_mode();
             state.cachedInvScale = 1 / main_fetch_safe_scale();
-            state.lastX = (ev.position.x - state.drawCanvasRect.left) * state.cachedInvScale;
-            state.lastY = (ev.position.y - state.drawCanvasRect.top) * state.cachedInvScale;
+            const startPt = main_client_to_canvas(ev.position.x, ev.position.y);
+            state.lastX = startPt.x;
+            state.lastY = startPt.y;
             main_start_stroke(state.drawMode === 'eraser' ? 'erase' : 'draw');
             if (state.drawMode === 'eraser') {
                 main_show_eraser_hint();
@@ -1835,16 +1910,19 @@ function main_setup_gesture_system() {
 
         state.currentPressure = ev.originEvent?.pressure || 0.5;
 
+        if (state.isRegionErasing) {
+            main_lasso_erase_update(ev.position.x, ev.position.y);
+            return;
+        }
+
         if (state.drawMode === 'eraser' && state.isDrawing) {
             main_update_eraser_hint_position(ev.position.x, ev.position.y);
         }
 
         if (state.isDrawing && state.drawMode !== 'move') {
-            const rect = state.drawCanvasRect;
-            if (!rect) return;
-            const invScale = state.cachedInvScale;
-            const x = (ev.position.x - rect.left) * invScale;
-            const y = (ev.position.y - rect.top) * invScale;
+            const pt = main_client_to_canvas(ev.position.x, ev.position.y);
+            const x = pt.x;
+            const y = pt.y;
 
             const dx = x - state.lastX;
             const dy = y - state.lastY;
@@ -1884,6 +1962,11 @@ function main_setup_gesture_system() {
             }
             return;
         }
+        if (state.isRegionErasing) {
+            main_lasso_erase_update(ev.position.x, ev.position.y);
+            await main_lasso_erase_commit();
+            return;
+        }
         if (state.isDrawing) {
             main_flush_last_segment(ev.position.x, ev.position.y);
             main_hide_drawing_mode();
@@ -1900,7 +1983,7 @@ function main_setup_gesture_system() {
     window._gestureDrag = drag;
 
     drag.onDragStarted = () => {
-        if (state.isPalmErasing || state.isDrawing || state.isScaling) return;
+        if (state.isPalmErasing || state.isDrawing || state.isScaling || state.isRegionErasing) return;
         // 两指及以上交给 pinch 处理，单指拖拽不介入（防止与缩放锚点冲突）
         if (input.activeCount >= 2) return;
         state.isDragging = true;
@@ -1969,6 +2052,8 @@ function main_setup_gesture_system() {
 
         state.isScaling = true;
         state.startScale = state.scale;
+        state._gestureRotating = false;
+        state._gestureStartRotation = state.cameraRotation || 0;
 
         // 缩放边界阻尼器：消除贴墙时的触控噪声"呼吸"抖动
         state._zoomDamper ??= new ZoomWallDamper();
@@ -2030,6 +2115,20 @@ function main_setup_gesture_system() {
         main_update_move_bound();
         main_update_canvas_position();
 
+        // 两指旋转：仅摄像头预览下生效（把画面转正，拍照时一并烘焙进图片）
+        if (useV2 && state.isCameraOpen && typeof ev.angleFromStart === 'number') {
+            const degFromStart = ev.angleFromStart * 180 / Math.PI;
+            if (!state._gestureRotating && Math.abs(degFromStart) > 8) {
+                state._gestureRotating = true;
+            }
+            if (state._gestureRotating) {
+                const deltaDeg = (ev.angleDelta || 0) * 180 / Math.PI;
+                if (deltaDeg !== 0) {
+                    main_set_camera_rotation((state.cameraRotation || 0) + deltaDeg);
+                }
+            }
+        }
+
         main_update_gesture_velocity(true);
 
         // 脏检查 + rAF 节流（与拖拽路径对齐，避免每帧直接写 DOM）
@@ -2044,6 +2143,10 @@ function main_setup_gesture_system() {
 
     pinch.onPinchCompleted = () => {
         state.isScaling = false;
+        if (state._gestureRotating) {
+            state._gestureRotating = false;
+            main_save_rotation_setting(state.cameraRotation || 0);
+        }
         dom.canvasWrapper.style.willChange = '';
         dom.canvasWrapper.classList.remove('dragging');
         main_cancel_zoom_debounce();
@@ -2092,6 +2195,24 @@ function main_setup_settings_events() {
     document.getElementById('btnRotateRight')?.addEventListener('click', () => {
         main_update_image_rotation('right');
     });
+
+    // 任意角度旋转滑块：
+    //   摄像头模式 → 调预览角度（可持久化为默认角度）
+    //   图片模式   → 调"当前这张图"自己的角度（每张图独立，不重采样像素）
+    const rotSlider = document.getElementById('cameraRotationSlider');
+    rotSlider?.addEventListener('input', (ev) => {
+        const deg = parseFloat(ev.target.value);
+        if (Number.isNaN(deg)) return;
+        if (state.isCameraOpen) main_set_camera_rotation(deg, false);
+        else main_set_current_image_rotation(deg);
+    });
+    rotSlider?.addEventListener('change', (ev) => {
+        const deg = parseFloat(ev.target.value);
+        if (Number.isNaN(deg)) return;
+        // 摄像头角度才需要写进配置；图片角度跟着这张图走，不落盘
+        if (state.isCameraOpen) main_save_rotation_setting(deg);
+    });
+    main_sync_rotation_ui();
 
     // 亮度 / 对比度 / 黑白 控件
     const brightnessEl = document.getElementById('cameraBrightness');
@@ -2184,7 +2305,10 @@ function main_setup_click_outside() {
         const settingsPanel = dom.settingsPanel;
         const isClickInsideSettings = settingsPanel.contains(e.target);
         const isClickOnBtnSettings = dom.btnSettings.contains(e.target);
-        
+
+        // 刚由齿轮打开的面板：本次 click 不关它（否则会出现"点了没反应"）
+        if (Date.now() - (window.__settingsOpenedAt || 0) < 250) return;
+
         if (!isClickInsideSettings && !isClickOnBtnSettings) {
             main_hide_settings_panel();
         }
@@ -2210,11 +2334,20 @@ function main_setup_mode_events() {
             main_update_mode('eraser');
         }
     });
+    if (dom.btnRegionErase) {
+        dom.btnRegionErase.addEventListener('click', () => {
+            main_update_mode('region');
+        });
+    }
 }
 
 // 切换模式
 async function main_update_mode(mode) {
     const bb = window.blackboardManager;
+    if (mode === 'region' && bb?.is_open) {
+        main_show_toast(window.i18n?.format_translate('toolbar.regionEraseBlackboard') || '圈选擦除仅在主画面可用');
+        return;
+    }
     if (bb?.is_open) {
         // 通过 DrawingEngine 提交未完成笔画
         if (bb.drawing_engine?.is_drawing) {
@@ -2266,11 +2399,12 @@ async function main_update_mode(mode) {
     state.isDragging = false;
     state.isScaling = false;
     main_cancel_zoom_debounce();
+    main_lasso_erase_cancel();
     
     main_hide_pen_control_panel();
     
-    [dom.btnMove, dom.btnComment, dom.btnEraser].forEach(btn => {
-        btn.classList.remove('primary-btn');
+    [dom.btnMove, dom.btnComment, dom.btnEraser, dom.btnRegionErase].forEach(btn => {
+        btn?.classList.remove('primary-btn');
     });
     
     dom.canvasWrapper.classList.remove('drawing', 'dragging');
@@ -2302,6 +2436,13 @@ async function main_update_mode(mode) {
             main_update_eraser_style();
             main_enter_annotate_camera_fps();
             break;
+        case 'region':
+            if (dom.btnRegionErase) dom.btnRegionErase.classList.add('primary-btn');
+            dom.canvasWrapper.style.cursor = 'crosshair';
+            main_hide_eraser_hint();
+            main_enter_annotate_camera_fps();
+            main_show_toast(window.i18n?.format_translate('toolbar.regionEraseHint') || '随手画一个圈（不用闭合），圈内笔迹将被擦除');
+            break;
     }
     
     console.log(`切换到 ${mode} 模式`);
@@ -2309,14 +2450,46 @@ async function main_update_mode(mode) {
 
 // 工具按钮事件
 function main_setup_tool_events() {
-    dom.btnUndo.addEventListener('click', () => {
+    const dispatch_undo = () => {
         if (window.blackboardManager?.is_open) {
             window.blackboardManager.handle_undo();
+        } else if (window.documentReaderManager?.is_open) {
+            window.documentReaderManager.handle_undo();
         } else {
             main_handle_undo();
         }
+    };
+    const dispatch_redo = () => {
+        if (window.blackboardManager?.is_open) {
+            window.blackboardManager.handle_redo();
+        } else if (window.documentReaderManager?.is_open) {
+            window.documentReaderManager.handle_redo();
+        } else {
+            main_handle_redo();
+        }
+    };
+    dom.btnUndo.addEventListener('click', dispatch_undo);
+    if (dom.btnRedo) dom.btnRedo.addEventListener('click', dispatch_redo);
+
+    // 键盘快捷键：Ctrl+Z 撤销，Ctrl+Y / Ctrl+Shift+Z 恢复
+    window.addEventListener('keydown', (e) => {
+        if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+        const el = document.activeElement;
+        const tag = (el?.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+        const k = (e.key || '').toLowerCase();
+        if (k === 'z' && !e.shiftKey) {
+            e.preventDefault();
+            dispatch_undo();
+        } else if (k === 'y' || (k === 'z' && e.shiftKey)) {
+            e.preventDefault();
+            dispatch_redo();
+        }
     });
+
     dom.btnPhoto.addEventListener('click', main_save_photo);
+    if (dom.btnSwitchCamera) dom.btnSwitchCamera.addEventListener('click', main_handle_switch_camera);
+    if (dom.btnExport) dom.btnExport.addEventListener('click', main_handle_export_image);
     dom.btnLight.addEventListener('click', main_handle_light_toggle);
     // 展台灯状态同步（来自设置页或其它窗口的开关操作）
     if (window.__TAURI__) {
@@ -2658,7 +2831,127 @@ function main_setup_pen_control_events() {
 
     // 初始化颜色按钮
     main_update_color_buttons();
+
+    // ---- 自定义调色板 ----
+    main_setup_custom_color_picker();
 }
+
+// ====== 自定义调色板（任意颜色） ======
+
+// 最近用过的自定义颜色（最多 8 个），持久化到设置里
+const CUSTOM_COLOR_SLOTS_MAX = 8;
+
+function main_normalize_hex(hex) {
+    if (typeof hex !== 'string') return null;
+    let s = hex.trim().toLowerCase();
+    if (!s.startsWith('#')) s = '#' + s;
+    if (/^#[0-9a-f]{3}$/.test(s)) {
+        s = '#' + s[1] + s[1] + s[2] + s[2] + s[3] + s[3];
+    }
+    if (!/^#[0-9a-f]{6}$/.test(s)) return null;
+    return s;
+}
+
+function main_setup_custom_color_picker() {
+    const panel = dom.penControlPanel;
+    const customBtn = document.getElementById('penColorCustom');
+    const picker = document.getElementById('penColorPicker');
+    if (!panel || !customBtn || !picker) return;
+
+    // 同步取色器初值
+    picker.value = main_normalize_hex(DRAW_CONFIG.penColor) || '#ef4444';
+
+    // 点彩虹色块 → label 自动把点击转发给内部 input，弹出系统调色盘
+    // （这里只需拦截冒泡，避免面板被画布事件关掉）
+    customBtn.addEventListener('click', (e) => e.stopPropagation());
+    customBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    // 系统调色盘里拖动时实时生效
+    picker.addEventListener('input', () => {
+        main_apply_custom_color(picker.value, false);
+    });
+
+    // 关闭调色盘后记住这个颜色
+    picker.addEventListener('change', () => {
+        main_apply_custom_color(picker.value, true);
+    });
+
+    // 阻止面板上的 pointer 事件穿透到画布
+    panel.addEventListener('pointerdown', (e) => e.stopPropagation());
+    panel.addEventListener('pointerup', (e) => e.stopPropagation());
+
+    // 面板显示时同步一次取色器当前值
+    window.main_sync_custom_color_picker = () => {
+        const cur = main_normalize_hex(DRAW_CONFIG.penColor);
+        if (cur) picker.value = cur;
+    };
+}
+
+/**
+ * 把自定义色块的中心小圆点同步成当前选中的颜色
+ * @param {string|null} color
+ */
+function main_sync_custom_color_swatch(color) {
+    const customBtn = document.getElementById('penColorCustom');
+    if (!customBtn) return;
+    if (color) {
+        customBtn.style.setProperty('--pen-custom-color', color);
+    } else {
+        customBtn.style.removeProperty('--pen-custom-color');
+    }
+}
+
+/**
+ * 应用自定义颜色
+ * @param {string} hex
+ * @param {boolean} remember - 是否记录到"最近使用"
+ */
+function main_apply_custom_color(hex, remember) {
+    const color = main_normalize_hex(hex);
+    if (!color) return;
+
+    DRAW_CONFIG.penColor = color;
+
+    // 实时同步笔触
+    if (state.drawMode === 'comment') main_update_pen_style();
+    main_update_pen_preset_dot_color();
+    main_sync_custom_color_swatch(color);
+    main_update_color_button_active();
+
+    if (remember) main_remember_custom_color(color);
+}
+
+function main_remember_custom_color(color) {
+    // 自定义颜色直接作为当前笔色使用，并持久化，下次启动自动恢复
+    DRAW_CONFIG.penColor = color;
+    main_persist_custom_color(color);
+}
+
+function main_persist_custom_color(color) {
+    try {
+        if (!window.__TAURI__?.core?.invoke) return;
+        window.__TAURI__.core.invoke('settings_save_all', {
+            settings: { penLastCustomColor: color }
+        }).catch(() => {});
+    } catch (_) { /* ignore */ }
+}
+
+/**
+ * 启动时恢复上次用的自定义颜色（由 init.js 在设置加载完成后调用）
+ * @param {string} hex
+ */
+function main_restore_custom_color(hex) {
+    const color = main_normalize_hex(hex);
+    if (!color) return;
+
+    const picker = document.getElementById('penColorPicker');
+    if (picker) picker.value = color;
+
+    DRAW_CONFIG.penColor = color;
+    main_update_color_button_active();
+    main_sync_custom_color_swatch(color);
+}
+window.main_restore_custom_color = main_restore_custom_color;
 
 // RGB转十六进制颜色
 function main_calc_rgb_to_hex(r, g, b) {
@@ -2694,12 +2987,21 @@ function main_update_color_buttons() {
 
 function main_update_color_button_active() {
     const colorButtons = document.querySelectorAll('.pen-color-btn');
+    let matched = false;
     colorButtons.forEach(btn => {
         btn.classList.remove('active');
         if (btn.dataset.color === DRAW_CONFIG.penColor) {
             btn.classList.add('active');
+            matched = true;
         }
     });
+    // 当前笔色不在 15 个预设里（说明用的是自定义调色盘）→ 高亮彩虹色块
+    if (!matched) {
+        const customBtn = document.getElementById('penColorCustom');
+        if (customBtn && main_normalize_hex(DRAW_CONFIG.penColor)) {
+            customBtn.classList.add('active');
+        }
+    }
     main_update_pen_preset_dot_color();
 }
 
@@ -2798,6 +3100,11 @@ function main_show_pen_control_panel(targetBtn, mode) {
     panel.style.visibility = 'visible';
     panel.style.opacity = '1';
     panel.classList.add('visible');
+
+    // 同步"自定义颜色"取色器的当前值
+    if (typeof window.main_sync_custom_color_picker === 'function') {
+        window.main_sync_custom_color_picker();
+    }
 }
 
 function main_hide_pen_control_panel() {
@@ -2930,9 +3237,9 @@ async function main_end_palm_erase() {
 
 function main_flush_last_segment(clientX, clientY) {
     if (!state.drawCanvasRect) return;
-    const invScale = state.cachedInvScale;
-    const x = (clientX - state.drawCanvasRect.left) * invScale;
-    const y = (clientY - state.drawCanvasRect.top) * invScale;
+    const pt = main_client_to_canvas(clientX, clientY);
+    const x = pt.x;
+    const y = pt.y;
     const dx = x - state.lastX;
     const dy = y - state.lastY;
     if (dx !== 0 || dy !== 0) {
@@ -3252,8 +3559,18 @@ async function main_handle_undo() {
     console.log('撤销操作');
 }
 
+async function main_handle_redo() {
+    historyCompactor.cancelCompaction();
+    state.baseImageLoadId++;
+    state.compactSnapshotId = (state.compactSnapshotId || 0) + 1;
+    realPenManager.invalidate_cache();
+    await history_handle_redo();
+    console.log('重做操作');
+}
+
 function main_update_history_button_status() {
-    dom.btnUndo.disabled = !history_validate_undo();
+    if (dom.btnUndo) dom.btnUndo.disabled = !history_validate_undo();
+    if (dom.btnRedo) dom.btnRedo.disabled = !history_validate_redo();
 }
 
 // 清空画布
@@ -3293,6 +3610,286 @@ async function main_delete_all_drawings() {
     }
     
     console.log('清空所有批注');
+}
+
+// ====== 轻提示（toast） ======
+let _vs_toast_el = null;
+let _vs_toast_timer = null;
+
+/**
+ * 屏幕底部轻提示
+ * @param {string} text
+ * @param {number} [duration=2000]
+ */
+function main_show_toast(text, duration = 2000) {
+    if (!text) return;
+    if (!_vs_toast_el || !_vs_toast_el.isConnected) {
+        _vs_toast_el = document.createElement('div');
+        _vs_toast_el.id = 'vsToast';
+        _vs_toast_el.className = 'vs-toast';
+        document.body.appendChild(_vs_toast_el);
+    }
+    _vs_toast_el.textContent = text;
+    _vs_toast_el.classList.add('show');
+    clearTimeout(_vs_toast_timer);
+    _vs_toast_timer = setTimeout(() => _vs_toast_el?.classList.remove('show'), duration);
+}
+window.main_show_toast = main_show_toast;
+
+// ====== 圈选擦除（随手画一条闭合曲线，曲线包围区域内的笔迹整块擦除） ======
+//
+// 坐标真源是"屏幕 client 坐标"：手势过程中只记录 clientX / clientY，
+// 预览和真正擦除都由同一套校准矩阵换算 —— 两者共用一套数字，不可能各偏一点。
+
+let _lasso_svg_el = null;
+let _lasso_path_el = null;
+
+// 圈选路径（屏幕 client 坐标）
+const _lasso_raw_points = [];
+
+// 本次校准得到的"屏幕 client → 叠加层用户坐标"矩阵（null 表示还没校准）
+let _lasso_calib = null;
+
+function main_lasso_get_svg() {
+    if (_lasso_svg_el && _lasso_svg_el.isConnected) return _lasso_svg_el;
+    const wrapper = dom.canvasWrapper;
+    if (!wrapper) return null;
+
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('id', 'lassoEraseOverlay');
+    svg.setAttribute('class', 'lasso-erase-overlay');
+    // 铺满整个 wrapper，内部用 1:1 用户坐标（与画布逻辑坐标同一套）
+    svg.style.position = 'absolute';
+    svg.style.left = '0';
+    svg.style.top = '0';
+    svg.style.width = '100%';
+    svg.style.height = '100%';
+    svg.style.pointerEvents = 'none';
+    svg.style.zIndex = '60';
+    svg.style.display = 'none';
+
+    const poly = document.createElementNS(ns, 'polygon');
+    poly.setAttribute('class', 'lasso-erase-polygon');
+    poly.setAttribute('points', '');
+
+    const line = document.createElementNS(ns, 'polyline');
+    line.setAttribute('class', 'lasso-erase-line');
+    line.setAttribute('points', '');
+
+    svg.appendChild(poly);
+    svg.appendChild(line);
+    wrapper.appendChild(svg);
+
+    _lasso_svg_el = svg;
+    _lasso_path_el = { poly, line };
+    return svg;
+}
+
+/**
+ * 校准圈选叠加层的坐标换算（每次圈选都会重新校准一次）。
+ *
+ * 叠加层 SVG 就贴在 canvas-wrapper 里，它的用户坐标系与画布逻辑坐标是同一套；
+ * 直接问浏览器要 getScreenCTM()（元素→屏幕的矩阵）再取逆，
+ * 就能把 client 坐标精确换算成叠加层坐标 —— 平移、缩放、DPR、窗口 resize、
+ * 容器边框 / padding 全部由浏览器自己算好，不再依赖手写的 (x - rect - canvasX) / scale。
+ *
+ * 这样做的意义：以前预览和擦除是两套手写换算，任一环节（缩放、边框、窗口变化）
+ * 差一点点，就会出现"画出来的圈"和"实际擦掉的范围"错位；
+ * 现在预览和擦除共用同一个矩阵，并且 begin / commit 各强制校准一次，
+ * 想偏都偏不了。
+ *
+ * @param {boolean} [force=false] 是否强制重新问一次浏览器（true 时丢弃缓存）
+ * @returns {{inv: DOMMatrix, screenScale: number, stamp: number}|null}
+ */
+function main_lasso_calibrate(force = false) {
+    if (!force && _lasso_calib) return _lasso_calib;
+    const svg = main_lasso_get_svg();
+    // 元素不可见时 getScreenCTM() 不可靠：沿用上一次的校准结果，别把好数据覆盖掉
+    if (!svg || svg.style.display === 'none') return _lasso_calib;
+
+    let ctm = null;
+    try {
+        ctm = svg.getScreenCTM();
+    } catch (e) {
+        ctm = null;
+    }
+    if (!ctm || !Number.isFinite(ctm.a) || !Number.isFinite(ctm.b) ||
+        !Number.isFinite(ctm.c) || !Number.isFinite(ctm.d) ||
+        Math.abs(ctm.a * ctm.d - ctm.b * ctm.c) < 1e-9) {
+        _lasso_calib = null;
+        return null;
+    }
+
+    _lasso_calib = {
+        inv: ctm.inverse(),
+        // 1 个叠加层用户单位在屏幕上占多少像素（= 当前视图缩放）
+        screenScale: Math.max(0.01, Math.hypot(ctm.a, ctm.b)),
+        stamp: Date.now(),
+    };
+    return _lasso_calib;
+}
+
+/** 屏幕 client 坐标 → 叠加层用户坐标（= 画布逻辑坐标） */
+function main_lasso_screen_to_local(clientX, clientY) {
+    const calib = main_lasso_calibrate();
+    if (calib && calib.inv) {
+        const m = calib.inv;
+        return {
+            x: m.a * clientX + m.c * clientY + m.e,
+            y: m.b * clientX + m.d * clientY + m.f,
+        };
+    }
+    // 兜底：叠加层还没建好时退回主画布换算（同一套画布坐标，缩放档位下也不会偏）
+    return main_client_to_canvas(clientX, clientY);
+}
+
+/** 校准自检：把校准结果和旧的画布换算比一次，偏差过大只打日志、不打断用户 */
+function main_lasso_verify_calibration(clientX, clientY) {
+    const calib = _lasso_calib;
+    if (!calib) return;
+    const local = main_lasso_screen_to_local(clientX, clientY);
+    const legacy = main_client_to_canvas(clientX, clientY);
+    const drift = Math.hypot(local.x - legacy.x, local.y - legacy.y);
+    calib.drift = drift;
+    if (drift > 0.75) {
+        console.warn(`[圈选擦除] 已按校准结果修正坐标：与旧换算偏差 ${drift.toFixed(2)}px（当前缩放 ${calib.screenScale.toFixed(3)}）`);
+    }
+}
+
+// 预览线宽：叠加层用 vector-effect: non-scaling-stroke（线宽按屏幕像素算），
+// 所以这里乘上校准得到的实时缩放，屏幕上看到的宽度就等于橡皮直径。
+function main_lasso_get_pen_width_px() {
+    const calib = main_lasso_calibrate();
+    const scale = calib ? calib.screenScale : main_fetch_safe_scale();
+    return Math.max(2, DRAW_CONFIG.eraserSize || 15) * scale;
+}
+
+function main_lasso_render() {
+    if (!_lasso_svg_el || !_lasso_path_el) return;
+    if (_lasso_raw_points.length === 0) {
+        _lasso_path_el.poly.setAttribute('points', '');
+        _lasso_path_el.line.setAttribute('points', '');
+        return;
+    }
+    // 每帧都走校准换算：手势中途缩放 / 窗口变化也能立刻跟上
+    const local = [];
+    for (let i = 0; i < _lasso_raw_points.length; i++) {
+        const p = _lasso_raw_points[i];
+        local.push(main_lasso_screen_to_local(p.x, p.y));
+    }
+    const pts = local.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+    _lasso_path_el.line.setAttribute('points', pts);
+    // 3 个点以上就显示"自动闭合"后的填充预览（首尾不重合也能圈选）
+    if (local.length >= 3) {
+        _lasso_path_el.poly.setAttribute('points', pts);
+    } else {
+        _lasso_path_el.poly.setAttribute('points', '');
+    }
+}
+
+/**
+ * 开始圈选擦除（clientX, clientY 为屏幕 client 坐标）
+ */
+function main_lasso_erase_begin(clientX, clientY) {
+    const svg = main_lasso_get_svg();
+    if (!svg) return;
+
+    state.isRegionErasing = true;
+    state.lassoDirty = false;
+    _lasso_raw_points.length = 0;
+
+    // 先让叠加层可见，再校准一次（display:none 时 getScreenCTM() 不可靠）
+    svg.style.display = 'block';
+    _lasso_calib = null;
+    main_lasso_calibrate(true);
+
+    _lasso_raw_points.push({ x: clientX, y: clientY });
+    main_lasso_verify_calibration(clientX, clientY);
+
+    _lasso_path_el.line.style.strokeWidth = `${main_lasso_get_pen_width_px()}px`;
+    main_lasso_render();
+}
+
+/**
+ * 圈选过程中追加路径点
+ */
+function main_lasso_erase_update(clientX, clientY) {
+    if (!state.isRegionErasing) return;
+    const last = _lasso_raw_points[_lasso_raw_points.length - 1];
+    state.lassoDirty = true;
+    if (last) {
+        const dx = clientX - last.x;
+        const dy = clientY - last.y;
+        // 采样抽稀：屏幕上移动超过 2px 才记录，点数不会爆
+        if (dx * dx + dy * dy < 4) return;
+    }
+    _lasso_raw_points.push({ x: clientX, y: clientY });
+    main_lasso_render();
+}
+
+function main_lasso_erase_cancel() {
+    state.isRegionErasing = false;
+    state.lassoDirty = false;
+    _lasso_raw_points.length = 0;
+    _lasso_calib = null;
+    if (_lasso_svg_el) _lasso_svg_el.style.display = 'none';
+    if (_lasso_path_el) {
+        _lasso_path_el.poly.setAttribute('points', '');
+        _lasso_path_el.line.setAttribute('points', '');
+    }
+}
+
+/**
+ * 屏幕坐标路径 → 画布坐标多边形（提交前强制再校准一次）。
+ *
+ * 叠加层用户坐标与画布逻辑坐标是同一套，所以这里不需要再乘 / 除一次缩放；
+ * 之前"再除一次 scale"的写法在缩放档位下会和预览差一个比例，正是偏位的来源之一。
+ */
+function main_lasso_to_canvas_polygon() {
+    main_lasso_calibrate(true);
+    const out = [];
+    for (let i = 0; i < _lasso_raw_points.length; i++) {
+        const p = _lasso_raw_points[i];
+        out.push(main_lasso_screen_to_local(p.x, p.y));
+    }
+    return out;
+}
+
+async function main_lasso_erase_commit() {
+    main_lasso_calibrate(true);
+    const polygon = main_lasso_to_canvas_polygon();
+    const calib = _lasso_calib;
+    const commitScale = calib ? calib.screenScale : main_fetch_safe_scale();
+    main_lasso_erase_cancel();
+
+    if (polygon.length < 3) return;
+    const area = polygon_area(polygon);
+    // 圈选面积太小（相当于误触）直接忽略
+    if (area < 16) return;
+
+    if (!state.strokeHistory || state.strokeHistory.length === 0) {
+        main_show_toast(window.i18n?.format_translate('toolbar.regionEraseEmpty') || '圈选范围内没有可擦除的笔迹');
+        return;
+    }
+
+    const stroke = build_lasso_erase_stroke(polygon, {
+        scale: commitScale,
+        eraserSize: DRAW_CONFIG.eraserSize || 15,
+    });
+
+    if (stroke.points.length === 0) return;
+
+    const bounds = stroke.renderedBounds || stroke.bounds;
+    const cmd = new DrawCommand({
+        stroke,
+        strokeHistoryRef: state.strokeHistory,
+        redrawFn: () => main_render_all_strokes(bounds)
+    });
+    await history_execute_command(cmd, false);
+    if (window.tileRenderer) await main_render_all_strokes(bounds);
+    if (history_validate_compact()) main_init_compact();
+    main_update_history_button_status();
 }
 
 function main_load_base_image(url) {
@@ -3368,20 +3965,71 @@ function main_save_photo() {
 
 function main_save_merged_canvas() {
     console.log('执行拍照功能');
+    main_export_merged_image();
+}
+
+/** 导出按钮：把当前图片/文档画面连同批注一起导出为 PNG（默认存到 ~/Pictures/ViewStage/日期/） */
+async function main_handle_export_image() {
+    if (state.isCameraOpen) {
+        main_show_toast(window.i18n?.format_translate('toolbar.exportNeedImage') || '请先在左侧缩略图里选一张图片，再导出带批注的画面');
+        return;
+    }
+    if (window.documentReaderManager?.is_open) {
+        main_show_toast(window.i18n?.format_translate('toolbar.exportDocUnsupported') || '文档阅读模式下请使用右上角的保存按钮');
+        return;
+    }
+    if (!state.currentImage && !dom.imageElement?.src) {
+        main_show_toast(window.i18n?.format_translate('toolbar.exportEmpty') || '当前没有可导出的画面');
+        return;
+    }
+    await main_export_merged_image();
+}
+
+async function main_export_merged_image() {
     const offscreen = main_fetch_offscreen_canvas();
     const mergedCtx = offscreen.ctx;
-    
+
     mergedCtx.fillStyle = '#3a3a3a';
     mergedCtx.fillRect(0, 0, DRAW_CONFIG.canvasW, DRAW_CONFIG.canvasH);
-    
-    if (dom.imageElement.src) {
-        mergedCtx.drawImage(dom.imageElement, 
-            parseFloat(dom.imageElement.style.left) || 0, 
-            parseFloat(dom.imageElement.style.top) || 0, 
-            parseFloat(dom.imageElement.style.width) || DRAW_CONFIG.canvasW, 
-            parseFloat(dom.imageElement.style.height) || DRAW_CONFIG.canvasH
-        );
+
+    const imgEl = dom.imageElement;
+    const hasImg = !!(imgEl && imgEl.src && imgEl.style.width);
+    let boxX = 0;
+    let boxY = 0;
+    let boxW = DRAW_CONFIG.canvasW;
+    let boxH = DRAW_CONFIG.canvasH;
+
+    if (hasImg) {
+        boxX = parseFloat(imgEl.style.left) || 0;
+        boxY = parseFloat(imgEl.style.top) || 0;
+        boxW = parseFloat(imgEl.style.width) || DRAW_CONFIG.canvasW;
+        boxH = parseFloat(imgEl.style.height) || DRAW_CONFIG.canvasH;
+        // 图片可能带"按图独立"的旋转角度：导出时同样旋转绘制，
+        // 并把裁剪框换成旋转后的包围盒，避免导出的图缺角。
+        const exportRotation = main_fetch_current_image_rotation();
+        if (exportRotation) {
+            const exportRad = exportRotation * Math.PI / 180;
+            const exportAbsCos = Math.abs(Math.cos(exportRad));
+            const exportAbsSin = Math.abs(Math.sin(exportRad));
+            const centerX = boxX + boxW / 2;
+            const centerY = boxY + boxH / 2;
+            mergedCtx.save();
+            mergedCtx.translate(centerX, centerY);
+            mergedCtx.rotate(exportRad);
+            mergedCtx.drawImage(imgEl, -boxW / 2, -boxH / 2, boxW, boxH);
+            mergedCtx.restore();
+
+            const rotatedW = boxW * exportAbsCos + boxH * exportAbsSin;
+            const rotatedH = boxW * exportAbsSin + boxH * exportAbsCos;
+            boxX = centerX - rotatedW / 2;
+            boxY = centerY - rotatedH / 2;
+            boxW = rotatedW;
+            boxH = rotatedH;
+        } else {
+            mergedCtx.drawImage(imgEl, boxX, boxY, boxW, boxH);
+        }
     }
+
     const tr = window.tileRenderer;
     if (tr) {
         for (const info of tr.tileInfos) {
@@ -3396,13 +4044,36 @@ function main_save_merged_canvas() {
             }
         }
     }
-    
-    const link = document.createElement('a');
-    link.download = `photo_${Date.now()}.png`;
-    link.href = offscreen.canvas.toDataURL('image/png');
-    link.click();
-    
+
+    // 只导出画面本身的范围，去掉 2 倍画布的多余留白
+    const crop = document.createElement('canvas');
+    crop.width = Math.max(1, Math.round(boxW));
+    crop.height = Math.max(1, Math.round(boxH));
+    const cropCtx = crop.getContext('2d');
+    cropCtx.drawImage(offscreen.canvas, boxX, boxY, boxW, boxH, 0, 0, crop.width, crop.height);
     main_release_offscreen_canvas(offscreen);
+
+    const dataUrl = crop.toDataURL('image/png');
+
+    if (window.__TAURI__) {
+        try {
+            const result = await window.__TAURI__.core.invoke('image_save_file', { imageData: dataUrl, prefix: 'export' });
+            const prefix = window.i18n?.format_translate('toolbar.exportDone') || '已导出到';
+            main_show_toast(`${prefix} ${result?.path || ''}`, 4200);
+            console.log('已导出带批注图片:', result?.path);
+            return result;
+        } catch (err) {
+            console.error('导出图片失败:', err);
+            main_show_toast(`${window.i18n?.format_translate('toolbar.exportFailed') || '导出失败'}：${err}`);
+            return null;
+        }
+    }
+
+    const link = document.createElement('a');
+    link.download = `viewstage_${Date.now()}.png`;
+    link.href = dataUrl;
+    link.click();
+    return null;
 }
 
 function main_update_photo_button_state() {
@@ -3415,6 +4086,7 @@ function main_show_settings() {
     if (existingPanel) {
         main_hide_settings_panel();
     } else {
+        window.__settingsOpenedAt = Date.now();
         main_show_settings_panel();
     }
 }
@@ -3423,10 +4095,16 @@ function main_show_settings_panel() {
     main_hide_pen_control_panel();
     
     const panel = dom.settingsPanel;
+    // 先让面板可测量：可见性为 hidden 时 offsetHeight 为 0，会把面板贴在按钮上
+    panel.classList.add('visible');
+    // 先按"摄像头 / 图片"上下文决定显示哪些行，再测量高度，
+    // 否则上一次隐藏的行会让测出的高度偏小、面板压到工具栏上
+    main_sync_rotation_ui();
+    main_update_settings_controls_state();
     const btnRect = dom.btnSettings.getBoundingClientRect();
     const containerRect = document.querySelector('.main-function').getBoundingClientRect();
-    
-    const panelWidth = 130;
+
+    const panelWidth = panel.offsetWidth || 220;
     const panelHeight = panel.offsetHeight || 50;
     
     let left = btnRect.left - containerRect.left + (btnRect.width / 2) - (panelWidth / 2);
@@ -3443,22 +4121,38 @@ function main_show_settings_panel() {
     
     panel.style.left = `${left}px`;
     panel.style.top = `${top}px`;
-    panel.classList.add('visible');
 
-    main_update_settings_controls_state();
 }
 
 function main_hide_settings_panel() {
     dom.settingsPanel.classList.remove('visible');
 }
 
+/** 应用个性化界面缩放：底部主工具栏 / 侧边栏缩略图 */
+function main_apply_ui_scale(settings) {
+    if (!settings || typeof settings !== 'object') return;
+    const clamp = (v) => String(Math.min(1.5, Math.max(0.8, Number(v) || 1)));
+    const rootStyle = document.documentElement.style;
+    if (settings.toolbarScale !== undefined) {
+        rootStyle.setProperty('--vs-toolbar-scale', clamp(settings.toolbarScale));
+    }
+    if (settings.sidebarScale !== undefined) {
+        rootStyle.setProperty('--vs-sidebar-scale', clamp(settings.sidebarScale));
+    }
+}
+window.main_apply_ui_scale = main_apply_ui_scale;
+
 function main_update_settings_controls_state() {
     const brightnessRow = dom.settingsPanel?.querySelector('.settings-slider-row:has(#cameraBrightness)');
     const contrastRow = dom.settingsPanel?.querySelector('.settings-slider-row:has(#cameraContrast)');
     const brightnessInput = document.getElementById('cameraBrightness');
     const contrastInput = document.getElementById('cameraContrast');
+    const rotationRow = document.getElementById('settingsRotationRow');
+    const fineRow = document.getElementById('settingsFineRotationRow');
 
     const disabled = !state.isCameraOpen;
+    // 图片模式：已保存的图片也能用旋转按钮和角度滑块（角度按图独立）
+    const hasImage = !state.isCameraOpen && !!main_fetch_current_image_entry();
 
     if (brightnessRow) {
         brightnessRow.classList.toggle('settings-controls-disabled', disabled);
@@ -3472,91 +4166,213 @@ function main_update_settings_controls_state() {
     if (contrastInput) {
         contrastInput.disabled = disabled;
     }
+    if (fineRow) {
+    fineRow.style.display = (state.isCameraOpen || hasImage) ? '' : 'none';
+    }
+    if (rotationRow) {
+        rotationRow.style.display = (state.isCameraOpen || hasImage) ? '' : 'none';
+    }
 }
 
 function main_show_settings_window() {
-    if (window.__TAURI__) {
-        const { invoke } = window.__TAURI__.core;
-        invoke('window_show_settings').catch(error => {
-            console.error('打开设置窗口失败:', error);
-        });
+    if (!window.__TAURI__) return;
+    const { invoke } = window.__TAURI__.core;
+    invoke('window_show_settings').catch(error => {
+        // 打开失败必须让老师看见，否则就是「点了没反应」
+        console.error('打开设置窗口失败:', error);
+        const text = window.i18n?.format_translate('settings.openFailed') || '打开设置窗口失败';
+        const detail = String(error ?? '').slice(0, 120);
+        window.main_show_toast?.(detail ? `${text}：${detail}` : text, 5000);
+    });
+}
+
+/**
+ * 设置摄像头预览旋转角度（任意角度，非仅 90° 的倍数）
+ * @param {number} deg - 角度
+ * @param {boolean} [persist=false] - 是否写入配置（defaultRotation）
+ */
+function main_set_camera_rotation(deg, persist = false) {
+    const normalized = ((Number(deg) || 0) % 360 + 360) % 360;
+    state.cameraRotation = Math.round(normalized * 10) / 10;
+    if (state.isCameraOpen) {
+        main_update_camera_video_style();
+    }
+    const rotSlider = document.getElementById('cameraRotationSlider');
+    const rotValueEl = document.getElementById('cameraRotationValue');
+    if (rotSlider) rotSlider.value = String(Math.round(state.cameraRotation));
+    if (rotValueEl) rotValueEl.textContent = `${Math.round(state.cameraRotation)}°`;
+    if (persist) main_save_rotation_setting(state.cameraRotation);
+}
+
+function main_save_rotation_setting(deg) {
+    if (!window.__TAURI__) return;
+    try {
+        window.__TAURI__.core.invoke('settings_save_all', { settings: { defaultRotation: Number(deg) || 0 } })
+            .catch(err => console.warn('保存默认旋转角度失败:', err));
+    } catch (err) {
+        console.warn('保存默认旋转角度失败:', err);
     }
 }
 
-async function main_update_image_rotation(direction) {
-    if (state.isCameraOpen) {
-        if (direction === 'left') {
-            state.cameraRotation = (state.cameraRotation - 90 + 360) % 360;
-        } else {
-            state.cameraRotation = (state.cameraRotation + 90) % 360;
+/** 把选定的摄像头写入配置（重启后仍然使用这个摄像头） */
+function main_save_default_camera(deviceId) {
+    if (!window.__TAURI__) return;
+    try {
+        window.__TAURI__.core.invoke('settings_save_all', { settings: { defaultCamera: deviceId || '' } })
+            .catch(err => console.warn('保存默认摄像头失败:', err));
+    } catch (err) {
+        console.warn('保存默认摄像头失败:', err);
+    }
+}
+
+/** 依次切换摄像头（多摄像头场景） */
+async function main_handle_switch_camera() {
+    try {
+        const result = await cameraManager.switchCamera();
+        if (!result) {
+            main_show_toast(window.i18n?.format_translate('camera.onlyOne') || '只检测到一个摄像头，无法切换');
+            return;
         }
-        main_update_camera_video_style();
+        const prefix = window.i18n?.format_translate('camera.switchedTo') || '已切换到';
+        main_show_toast(`${prefix} ${result.label} (${result.index}/${result.total})`);
+    } catch (err) {
+        console.error('切换摄像头失败:', err);
+        main_show_toast(window.i18n?.format_translate('camera.switchFailed') || '切换摄像头失败');
+    }
+}
+
+// ===== 按图独立的旋转角度 =====
+// 旋转是"元数据"：每张图只记录自己的角度，用 CSS transform 显示，不重采样像素。
+// 这样 ↺ / ↻（±90°）和角度滑块改的是同一个值、可以任意叠加，
+// 也能随时转回原角度，且不会因为反复旋转而损失清晰度。
+
+/** 当前选中的图片条目（拍照 / 导入进相册的那张），没有则返回 null */
+function main_fetch_current_image_entry() {
+    const idx = state.currentImageIndex;
+    if (idx < 0 || idx >= state.imageList.length) return null;
+    const entry = state.imageList[idx];
+    if (!entry || !entry.full) return null;
+    return entry;
+}
+
+/** 当前选中图片的旋转角度（0~359.9）；没有选中图片时返回 0 */
+function main_fetch_current_image_rotation() {
+    const entry = main_fetch_current_image_entry();
+    if (!entry) return 0;
+    const deg = Number(entry.rotation);
+    if (!Number.isFinite(deg)) return 0;
+    return ((deg % 360) + 360) % 360;
+}
+
+/** 规范化角度到 [0, 360) 并保留一位小数 */
+function main_normalize_rotation(deg) {
+    const n = ((Number(deg) || 0) % 360 + 360) % 360;
+    return Math.round(n * 10) / 10;
+}
+
+/** 计算旋转后的等比适配（返回未旋转的绘制框 + 旋转后的包围盒尺寸） */
+function main_calc_image_fit(imgW, imgH, rotationDeg) {
+    const fill2x = DRAW_CONFIG.canvasFill2x;
+    const baseW = fill2x ? DRAW_CONFIG.canvasW : DRAW_CONFIG.screenW;
+    const baseH = fill2x ? DRAW_CONFIG.canvasH : DRAW_CONFIG.screenH;
+
+    const rotRad = main_normalize_rotation(rotationDeg) * Math.PI / 180;
+    const absCos = Math.abs(Math.cos(rotRad));
+    const absSin = Math.abs(Math.sin(rotRad));
+    // 任意角度旋转后按包围盒等比适配，保证整张图完整可见且居中
+    const bboxW = imgW * absCos + imgH * absSin;
+    const bboxH = imgW * absSin + imgH * absCos;
+    const fitScale = Math.min(baseW / bboxW, baseH / bboxH);
+    const drawW = imgW * fitScale;
+    const drawH = imgH * fitScale;
+
+    return {
+        drawW,
+        drawH,
+        drawX: (DRAW_CONFIG.canvasW - drawW) / 2,
+        drawY: (DRAW_CONFIG.canvasH - drawH) / 2,
+        bboxW: drawW * absCos + drawH * absSin,
+        bboxH: drawW * absSin + drawH * absCos
+    };
+}
+
+/** 按当前图片的旋转角度摆放 #imageElement（居中 + CSS rotate） */
+function main_apply_image_geometry(imgW, imgH) {
+    if (!imgW || !imgH) return;
+    const rotation = main_fetch_current_image_rotation();
+    const fit = main_calc_image_fit(imgW, imgH, rotation);
+    dom.imageElement.style.left = fit.drawX + 'px';
+    dom.imageElement.style.top = fit.drawY + 'px';
+    dom.imageElement.style.width = fit.drawW + 'px';
+    dom.imageElement.style.height = fit.drawH + 'px';
+    dom.imageElement.style.transformOrigin = 'center center';
+    dom.imageElement.style.transform = rotation ? `rotate(${rotation}deg)` : '';
+}
+
+/** 只重算图片层几何与旋转，不动 src、不重绘批注（滑块拖动时调用，开销极小） */
+function main_update_image_rotation_transform() {
+    const img = dom.imageElement;
+    if (!img || !img.src) return;
+    main_apply_image_geometry(img.naturalWidth || 0, img.naturalHeight || 0);
+}
+
+/** 设置当前选中图片的旋转角度（0~359.9，顺时针为正） */
+function main_set_current_image_rotation(deg) {
+    const entry = main_fetch_current_image_entry();
+    if (!entry) return;
+    const rounded = main_normalize_rotation(deg);
+    entry.rotation = rounded;
+    state.currentImageRotation = rounded;
+    main_update_image_rotation_transform();
+    main_sync_rotation_ui();
+    main_update_settings_controls_state();
+}
+
+/** 在当前角度上叠加 deltaDeg（↺ 传 -90，↻ 传 +90） */
+function main_rotate_selected_image_by(deltaDeg) {
+    if (state.isCameraOpen) {
+        main_set_camera_rotation((state.cameraRotation || 0) + deltaDeg);
+        return;
+    }
+    const entry = main_fetch_current_image_entry();
+    if (!entry) {
+        main_show_toast(window.i18n?.format_translate('rotation.noImage') || '当前没有可旋转的图片');
+        return;
+    }
+    main_set_current_image_rotation(main_fetch_current_image_rotation() + deltaDeg);
+}
+
+/** 同步旋转滑块 UI 到当前上下文（摄像头角度 / 当前图片角度） */
+function main_sync_rotation_ui() {
+    const deg = state.isCameraOpen ? (state.cameraRotation || 0) : main_fetch_current_image_rotation();
+    const shown = Math.round(main_normalize_rotation(deg)) % 360;
+    const rotSlider = document.getElementById('cameraRotationSlider');
+    const rotValueEl = document.getElementById('cameraRotationValue');
+    if (rotSlider) rotSlider.value = String(shown);
+    if (rotValueEl) rotValueEl.textContent = `${shown}°`;
+}
+
+/** 旋转入口：设置面板的 ↺ / ↻ 按钮，以及 Tauri 的 rotate-image 事件 */
+function main_update_image_rotation(direction) {
+    const delta = direction === 'left' ? -90 : 90;
+    if (state.isCameraOpen) {
+        main_set_camera_rotation((state.cameraRotation || 0) + delta);
         console.log(`摄像头画面已旋转到 ${state.cameraRotation}°`);
         return;
     }
-    
-    if (!state.currentImage) {
-        console.log('没有图片可旋转');
-        return;
-    }
-    
-    let rotatedDataUrl;
-    
-    if (window.__TAURI__) {
-        try {
-            const { invoke } = window.__TAURI__.core;
-            rotatedDataUrl = await invoke('image_update_rotation', { 
-                imageData: state.currentImage.src, 
-                direction: direction 
-            });
-            console.log('Rust 图片旋转完成');
-        } catch (error) {
-            console.error('Rust 图片旋转失败，使用前端降级方案:', error);
-            rotatedDataUrl = main_update_image_rotation_fallback(state.currentImage, direction);
-        }
-    } else {
-        rotatedDataUrl = main_update_image_rotation_fallback(state.currentImage, direction);
-    }
-    
-    const rotatedImg = new Image();
-    rotatedImg.onload = async () => {
-        state.currentImage = rotatedImg;
-        
-        if (state.currentImageIndex >= 0 && state.currentImageIndex < state.imageList.length) {
-            state.imageList[state.currentImageIndex].full = rotatedImg.src;
-            state.imageList[state.currentImageIndex].thumbnail = rotatedImg.src;
-            state.imageList[state.currentImageIndex].width = rotatedImg.width;
-            state.imageList[state.currentImageIndex].height = rotatedImg.height;
-            
-            main_update_sidebar_content();
-        }
-        
-        main_render_image_centered(rotatedImg);
-        console.log(`图片已向${direction === 'left' ? '左' : '右'}旋转`);
-    };
-    rotatedImg.src = rotatedDataUrl;
+    main_rotate_selected_image_by(delta);
 }
 
-function main_update_image_rotation_fallback(img, direction) {
-    const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    
-    if (direction === 'left') {
-        canvas.width = img.height;
-        canvas.height = img.width;
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate(-Math.PI / 2);
-        ctx.drawImage(img, -img.width / 2, -img.height / 2);
-    } else {
-        canvas.width = img.height;
-        canvas.height = img.width;
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.rotate(Math.PI / 2);
-        ctx.drawImage(img, -img.width / 2, -img.height / 2);
-    }
-    
-    return canvas.toDataURL('image/png');
+/** 把画布视野重新摆到能完整显示图片的位置（不动缩放，只居中） */
+function main_fit_canvas_to_view() {
+    state.canvasX = -(DRAW_CONFIG.canvasW * state.scale - DRAW_CONFIG.screenW) / 2;
+    state.canvasY = -(DRAW_CONFIG.canvasH * state.scale - DRAW_CONFIG.screenH) / 2;
+    main_update_move_bound();
+    main_update_canvas_position();
+    main_update_canvas_transform();
 }
+window.main_fit_canvas_to_view = main_fit_canvas_to_view;
+
 
 const SIDEBAR_PLACEHOLDER = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="113"><rect fill="#2a2a2e" width="200" height="113"/></svg>');
 
@@ -3621,6 +4437,7 @@ function main_show_sidebar() {
     const imageListText = window.i18n?.format_translate('sidebar.imageList') || '图片列表';
     const importImageText = window.i18n?.format_translate('sidebar.importImage') || '导入图片';
     const deleteText = window.i18n?.format_translate('common.delete') || '删除';
+    const showingText = window.i18n?.format_translate('sidebar.showing') || '展示中';
     const collapseText = window.i18n?.format_translate('common.collapse') || '收起';
     
     let imageListHTML = '';
@@ -3634,6 +4451,7 @@ function main_show_sidebar() {
             imageListHTML += `
                 <div class="sidebar-image-item ${isActive}" data-index="${index}">
                     <img src="${imgData.thumbnail}" class="sidebar-thumbnail" alt="${imageAlt}" loading="lazy"${filterStyle}>
+                    <span class="sidebar-image-badge">${showingText}</span>
                     <div class="sidebar-image-actions">
                         <button class="sidebar-btn-delete" title="${deleteText}">✕</button>
                     </div>
@@ -3706,6 +4524,8 @@ async function main_update_image_selection(index) {
                 
                 main_update_sidebar_selection();
                 main_update_photo_button_state();
+                main_sync_rotation_ui();
+                main_update_settings_controls_state();
                 console.log('返回摄像头');
             } catch (error) {
                 console.error('返回摄像头失败:', error);
@@ -3749,6 +4569,8 @@ async function main_update_image_selection(index) {
         await main_render_all_strokes();
         main_update_sidebar_selection();
         main_update_photo_button_state();
+        main_sync_rotation_ui();
+        main_update_settings_controls_state();
     };
     img.onerror = () => {
         console.error(`加载图片 ${index + 1} 失败`);
@@ -3832,6 +4654,7 @@ function main_update_sidebar_content() {
     
     const noImagesText = window.i18n?.format_translate('common.noImages') || '暂无图片';
     const deleteText = window.i18n?.format_translate('common.delete') || '删除';
+    const showingText = window.i18n?.format_translate('sidebar.showing') || '展示中';
     
     let imageListHTML = '';
     if (state.imageList.length === 0) {
@@ -3844,6 +4667,7 @@ function main_update_sidebar_content() {
             imageListHTML += `
                 <div class="sidebar-image-item ${isActive}" data-index="${index}">
                     <img src="${imgData.thumbnail}" class="sidebar-thumbnail" alt="${imageAlt}" loading="lazy"${filterStyle}>
+                    <span class="sidebar-image-badge">${showingText}</span>
                     <div class="sidebar-image-actions">
                         <button class="sidebar-btn-delete" title="${deleteText}">✕</button>
                     </div>
@@ -3978,7 +4802,6 @@ function main_show_file_sidebar() {
     `;
     console.log('展开文件侧边栏');
 }
-
 
 
 function main_update_file_sidebar_content() {
@@ -4314,10 +5137,13 @@ function main_hide_file_sidebar() {
 // === 摄像头功能（委托给 cameraManager） ===
 
 async function main_update_camera_state(open, options = {}) {
+    // 注意：默认是“软关闭”（见 camera.js close）——切到图片时摄像头流不 stop，
+    // 再切回来直接复用，省掉约 1 秒的重新初始化。
+    // 需要真正停流的场合（换摄像头 / 改分辨率 / 无摄像头模式）传 { keepAlive: false }。
     if (open) {
-        await cameraManager.open();
+        await cameraManager.open(options);
     } else {
-        await cameraManager.close();
+        await cameraManager.close(options);
     }
 }
 
@@ -4464,6 +5290,7 @@ async function main_load_image() {
                     canvasX: -(DRAW_CONFIG.canvasW - DRAW_CONFIG.screenW) / 2,
                     canvasY: -(DRAW_CONFIG.canvasH - DRAW_CONFIG.screenH) / 2
                 },
+                rotation: 0,
                 sourceId: main_create_source_id('pic')
             };
             
@@ -4503,7 +5330,7 @@ async function main_load_image() {
     input.click();
 }
 
-async function main_save_image_to_list_no_highlight(img, name, captureFilter) {
+async function main_save_image_to_list_no_highlight(img, name, captureFilter, rotation) {
     const blob = await fetch(img.src).then(r => r.blob());
     const blobUrl = URL.createObjectURL(blob);
     
@@ -4514,6 +5341,7 @@ async function main_save_image_to_list_no_highlight(img, name, captureFilter) {
         width: img.width,
         height: img.height,
         sourceId: main_create_source_id('pic'),
+        rotation: main_normalize_rotation(rotation),
         captureFilter: captureFilter || null
     };
     
@@ -4536,35 +5364,18 @@ window.main_default_scale = main_default_scale;
 function main_render_image_centered(img) {
     main_delete_image_layer();
     main_hide_no_camera_message();
-    
-    const fill2x = DRAW_CONFIG.canvasFill2x;
-    const baseW = fill2x ? DRAW_CONFIG.canvasW : DRAW_CONFIG.screenW;
-    const baseH = fill2x ? DRAW_CONFIG.canvasH : DRAW_CONFIG.screenH;
 
-    const imgRatio = img.width / img.height;
-    const baseRatio = baseW / baseH;
+    const imgW = img.naturalWidth || img.width;
+    const imgH = img.naturalHeight || img.height;
+    if (!imgW || !imgH) return;
 
-    let drawW, drawH, drawX, drawY;
-
-    if (imgRatio > baseRatio) {
-        drawW = baseW;
-        drawH = baseW / imgRatio;
-    } else {
-        drawH = baseH;
-        drawW = baseH * imgRatio;
-    }
-
-    const canvasW = DRAW_CONFIG.canvasW;
-    const canvasH = DRAW_CONFIG.canvasH;
-
-    drawX = (canvasW - drawW) / 2;
-    drawY = (canvasH - drawH) / 2;
-    
     dom.imageElement.src = img.src;
-    dom.imageElement.style.left = drawX + 'px';
-    dom.imageElement.style.top = drawY + 'px';
-    dom.imageElement.style.width = drawW + 'px';
-    dom.imageElement.style.height = drawH + 'px';
+    main_apply_image_geometry(imgW, imgH);
+
+    // 恢复拍摄时的 CSS filter（导入的图片没有，保持无滤镜）。
+    // 放在这里而不是各个调用点，避免关摄像头回到图片时残留摄像头滤镜。
+    const entry = main_fetch_current_image_entry();
+    dom.imageElement.style.filter = (entry && entry.captureFilter) ? entry.captureFilter : '';
 }
 
 function main_delete_image_layer() {
@@ -4573,6 +5384,8 @@ function main_delete_image_layer() {
     dom.imageElement.style.top = '0';
     dom.imageElement.style.width = DRAW_CONFIG.canvasW + 'px';
     dom.imageElement.style.height = DRAW_CONFIG.canvasH + 'px';
+    dom.imageElement.style.transformOrigin = 'center center';
+    dom.imageElement.style.transform = '';
 }
 
 function main_delete_image_blob_urls() {
@@ -4635,6 +5448,12 @@ window.main_fetch_visible_rect = main_fetch_visible_rect;
 window.main_load_pdf_from_path = main_load_pdf_from_path;
 window.main_update_camera_video_style = main_update_camera_video_style;
 window.main_update_settings_controls_state = main_update_settings_controls_state;
+window.main_fetch_current_image_entry = main_fetch_current_image_entry;
+window.main_fetch_current_image_rotation = main_fetch_current_image_rotation;
+window.main_set_current_image_rotation = main_set_current_image_rotation;
+window.main_rotate_selected_image_by = main_rotate_selected_image_by;
+window.main_update_image_rotation_transform = main_update_image_rotation_transform;
+window.main_sync_rotation_ui = main_sync_rotation_ui;
 window.StrokeQuadTree = StrokeQuadTree;
 
 /** 同步所有 overlay DPR（主界面 + 阅读器 + 黑板） */

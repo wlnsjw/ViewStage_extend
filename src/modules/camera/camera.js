@@ -6,15 +6,31 @@ export class CameraManager {
             rotation: -1, isMirrored: null
         };
         this._deferred_camera_setup = false;
+        // 常开策略：软关闭后把 MediaStream 存在这里，切回摄像头时直接复用
+        this._reserved_stream = null;
     }
 
-    // === 摄像头开启/关闭 ===
+    // === 摄像头开启/关闭（“常开”策略） ===
+    //
+    // 教室展台的典型操作是「看一眼照片 → 马上切回摄像头」。
+    // 原版每次切换都会 stop() 整条 MediaStream，再切回来要重新 getUserMedia，
+    // 中间有约 1 秒的黑屏/等待。
+    // 现在改成：切到图片时只把画面藏起来，流继续跑（软关闭）；
+    // 切回摄像头时直接把这条流接回来（_take_reserved_stream），不再重新初始化。
 
     async open() {
         const { state } = this.d;
         if (state.isCameraOpen) return;
 
         this.d.saveCurrentSourceData();
+
+        // 快速路径：之前只是软关闭，流还活着 —— 直接接回来，0 等待
+        const reserved = this._take_reserved_stream();
+        if (reserved) {
+            await this._attach_stream(reserved);
+            console.log('摄像头已重新接回（常开复用，无需重新初始化）');
+            return;
+        }
 
         // 如果没有保存的分辨率，探测摄像头能力以获取最高分辨率
         let maxW = state.cameraWidth;
@@ -78,12 +94,13 @@ export class CameraManager {
             };
         }
 
+        let stream;
         try {
-            state.cameraStream = await navigator.mediaDevices.getUserMedia(constraints);
+            stream = await navigator.mediaDevices.getUserMedia(constraints);
         } catch (constraintError) {
             if (constraintError.name === 'OverconstrainedError') {
                 console.warn('指定摄像头不可用，使用默认摄像头');
-                state.cameraStream = await navigator.mediaDevices.getUserMedia({
+                stream = await navigator.mediaDevices.getUserMedia({
                     video: true,
                     audio: false
                 });
@@ -95,6 +112,19 @@ export class CameraManager {
         if (targetDeviceId && !state.defaultCameraId) {
             state.defaultCameraId = targetDeviceId;
         }
+
+        await this._attach_stream(stream);
+    }
+
+    /**
+     * 把一条已经拿到的 MediaStream 接到状态和 video 元素上。
+     *
+     * 首次打开和「常开复用」共用这一段，保证两条路径行为完全一致
+     * （源切换、镜像判断、拍照按钮、展台灯、侧边栏选中状态都在这里统一处理）。
+     */
+    async _attach_stream(stream) {
+        const { state } = this.d;
+        state.cameraStream = stream;
         state.isCameraOpen = true;
         state.cameraAvailable = true;
         this.d.updateSettingsControlsState();
@@ -106,9 +136,9 @@ export class CameraManager {
 
         this.hideNoCameraMessage();
 
-        const videoTrack = state.cameraStream.getVideoTracks()[0];
-        const settings = videoTrack.getSettings();
-        const label = videoTrack.label.toLowerCase();
+        const videoTrack = stream.getVideoTracks()[0];
+        const settings = (videoTrack && videoTrack.getSettings) ? videoTrack.getSettings() : {};
+        const label = (videoTrack?.label || '').toLowerCase();
         state.isMirrored = label.includes('front') || label.includes('user') || label.includes('前置') || settings.facingMode === 'user';
 
         this._createVideo();
@@ -136,21 +166,40 @@ export class CameraManager {
             }
         }
 
-        console.log('摄像头已打开:', videoTrack.label || '未知设备', '分辨率:', settings.width, 'x', settings.height);
+        console.log('摄像头已打开:', (videoTrack?.label || '未知设备'), '分辨率:', settings.width, 'x', settings.height);
     }
 
-    async close() {
+    /**
+     * 关闭摄像头。
+     *
+     * 默认是**软关闭**：只把画面藏起来、状态复位，MediaStream 不 stop，
+     * 转存到 `_reserved_stream` 常开等待复用（所以再切回摄像头是 0 延迟）。
+     * 传 `{ keepAlive: false }` 才是真正的停止（换摄像头 / 改分辨率 / 无摄像头模式）。
+     */
+    async close(options = {}) {
         const { state, dom } = this.d;
+        const keepAlive = options.keepAlive !== false;
+
         if (state.cameraStream) {
-            state.cameraStream.getTracks().forEach(track => track.stop());
+            const live = state.cameraStream.getVideoTracks().some(t => t.readyState === 'live');
+            if (keepAlive && live) {
+                // 正常不会有两条闲置流，保险起见先把上一条放掉
+                this._dispose_reserved_stream();
+                this._reserved_stream = state.cameraStream;
+            } else {
+                state.cameraStream.getTracks().forEach(track => track.stop());
+            }
             state.cameraStream = null;
         }
+        if (!keepAlive) this._dispose_reserved_stream();
+
         state.isCameraOpen = false;
         state.isCameraReady = false;
         this.d.updateSettingsControlsState();
         if (dom.cameraVideo) {
             dom.cameraVideo.style.display = 'none';
-            dom.cameraVideo.srcObject = null;
+            // 常开复用时保留 srcObject（接回来才够快）；真关掉时才断开
+            if (!keepAlive) dom.cameraVideo.srcObject = null;
         }
         this.d.updatePhotoButtonState();
         this.d.saveCurrentSourceData();
@@ -172,7 +221,55 @@ export class CameraManager {
             this.d.resetSourceId();
         }
         if (dom.btnLight) dom.btnLight.style.display = 'none';
-        console.log('摄像头已关闭');
+        console.log(keepAlive ? '摄像头已暂时隐藏（常开，流未停止）' : '摄像头已关闭');
+    }
+
+    /** 取出常开的闲置流；流已结束 / 用户换了摄像头就丢掉，走完整重新打开流程 */
+    _take_reserved_stream() {
+        const stream = this._reserved_stream;
+        this._reserved_stream = null;
+        if (!stream) return null;
+
+        const track = stream.getVideoTracks()[0];
+        if (!track || track.readyState !== 'live') {
+            stream.getTracks().forEach(t => t.stop());
+            return null;
+        }
+        let liveDeviceId = '';
+        try { liveDeviceId = (track.getSettings?.().deviceId) || ''; } catch (_) { liveDeviceId = ''; }
+        const targetDeviceId = this.d.state.defaultCameraId || '';
+        if (targetDeviceId && liveDeviceId && targetDeviceId !== liveDeviceId) {
+            // 用户换过摄像头：老流必须真的放掉
+            stream.getTracks().forEach(t => t.stop());
+            return null;
+        }
+        return stream;
+    }
+
+    /** 彻底释放常开的闲置流（换摄像头 / 改分辨率 / 无摄像头模式 / 退出） */
+    _dispose_reserved_stream() {
+        const stream = this._reserved_stream;
+        this._reserved_stream = null;
+        if (stream) stream.getTracks().forEach(t => t.stop());
+    }
+
+    /** 让闲置流失效（下次 open() 走完整初始化），不打扰当前画面 */
+    invalidate_reserved_stream() {
+        this._dispose_reserved_stream();
+        if (this.d.dom.cameraVideo && !this.d.state.isCameraOpen) {
+            this.d.dom.cameraVideo.srcObject = null;
+        }
+    }
+
+    /** 退出前彻底释放摄像头（含常开的闲置流） */
+    dispose() {
+        this._dispose_reserved_stream();
+        const stream = this.d.state.cameraStream;
+        if (stream) {
+            stream.getTracks().forEach(t => t.stop());
+            this.d.state.cameraStream = null;
+        }
+        if (this.d.dom.cameraVideo) this.d.dom.cameraVideo.srcObject = null;
     }
 
     async toggle() {
@@ -184,14 +281,64 @@ export class CameraManager {
         }
     }
 
+    /** 枚举所有视频输入设备（必要时先申请权限以拿到可读标签） */
+    async _fetch_video_devices() {
+        try {
+            let devices = await navigator.mediaDevices.enumerateDevices();
+            let videoDevices = devices.filter(d => d.kind === 'videoinput');
+            if (videoDevices.length > 0 && videoDevices.every(d => !d.label)) {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                    stream.getTracks().forEach(t => t.stop());
+                    devices = await navigator.mediaDevices.enumerateDevices();
+                    videoDevices = devices.filter(d => d.kind === 'videoinput');
+                } catch (_) { /* 权限被拒时沿用无标签列表 */ }
+            }
+            return videoDevices;
+        } catch (err) {
+            console.warn('枚举摄像头失败:', err);
+            return [];
+        }
+    }
+
+    /**
+     * 在多摄像头之间轮换（并把选择持久化，重启后沿用）
+     * @returns {Promise<{deviceId: string, label: string, index: number, total: number}|null>}
+     *          只有一个摄像头时返回 null
+     */
     async switchCamera() {
         const { state } = this.d;
-        state.useFrontCamera = !state.useFrontCamera;
-        if (state.isCameraOpen) {
-            await this.close();
-            await this.open();
+        const devices = await this._fetch_video_devices();
+
+        if (devices.length < 2) {
+            state.useFrontCamera = !state.useFrontCamera;
+            return null;
         }
-        console.log(state.useFrontCamera ? '已切换到前置摄像头' : '已切换到后置摄像头');
+
+        const currentId = state.defaultCameraId || '';
+        let idx = devices.findIndex(d => d.deviceId === currentId);
+        if (idx < 0) {
+            // 摄像头可能是“常开但已隐藏”（软关闭），这时活跃流在 _reserved_stream 里
+            const liveStream = state.cameraStream || this._reserved_stream;
+            try {
+                const liveId = liveStream?.getVideoTracks?.()[0]?.getSettings?.().deviceId;
+                if (liveId) idx = devices.findIndex(d => d.deviceId === liveId);
+            } catch (_) { /* ignore */ }
+        }
+
+        const next = devices[(idx + 1) % devices.length];
+        state.defaultCameraId = next.deviceId;
+        state.useFrontCamera = false;
+        this.d.saveDefaultCamera?.(next.deviceId);
+
+        // 换摄像头必须真正停流，不能走“常开复用”
+        await this.close({ keepAlive: false });
+        await this.open();
+
+        const index = devices.indexOf(next) + 1;
+        const label = next.label || `摄像头 ${index}`;
+        console.log(`已切换到摄像头 ${index}/${devices.length}: ${label}`);
+        return { deviceId: next.deviceId, label, index, total: devices.length };
     }
 
     // === 延迟初始化 ===
@@ -228,6 +375,7 @@ export class CameraManager {
             state.isCameraReady = false;
             state.cameraAvailable = false;
             state.cameraStream = null;
+            this._dispose_reserved_stream();
             this.d.updateSettingsControlsState();
             if (dom.cameraVideo) {
                 dom.cameraVideo.style.display = 'none';
@@ -255,15 +403,23 @@ export class CameraManager {
     _createVideo() {
         const { state, dom } = this.d;
         const video = dom.cameraVideo;
-        if (!video) { console.error('找不到 video 元素素'); return; }
+        if (!video) { console.error('找不到 video 元素'); return; }
         video.srcObject = state.cameraStream;
-        video.play();
-        video.onloadedmetadata = () => {
+        const markReady = () => {
+            if (!state.isCameraOpen) return;   // 期间又被切走了，别把画面翻出来
             state.isCameraReady = true;
             console.log('摄像头视频就绪:', video.videoWidth, 'x', video.videoHeight);
             this.updateVideoStyle();
             video.style.display = 'block';
         };
+        // 常开复用时元数据早就加载完了，onloadedmetadata 不会再触发
+        if (video.readyState >= 1 && video.videoWidth > 0) {
+            markReady();
+        } else {
+            video.onloadedmetadata = markReady;
+        }
+        const playPromise = video.play();
+        if (playPromise && typeof playPromise.catch === 'function') playPromise.catch(() => {});
     }
 
     updateVideoStyle() {
@@ -275,20 +431,19 @@ export class CameraManager {
         if (!videoW || !videoH) return;
 
         const rotation = state.cameraRotation;
-        const videoRatio = videoW / videoH;
         const fill2x = DRAW_CONFIG.canvasFill2x;
         const baseW = fill2x ? DRAW_CONFIG.canvasW : DRAW_CONFIG.screenW;
         const baseH = fill2x ? DRAW_CONFIG.canvasH : DRAW_CONFIG.screenH;
-        const baseRatio = baseW / baseH;
 
-        let drawW, drawH;
-        if (videoRatio > baseRatio) {
-            drawW = baseW;
-            drawH = baseW / videoRatio;
-        } else {
-            drawH = baseH;
-            drawW = baseH * videoRatio;
-        }
+        // 任意角度旋转：用旋转后的包围盒做等比适配，保证画面完整可见且居中
+        const rotRad = ((((rotation || 0) % 360) + 360) % 360) * Math.PI / 180;
+        const absCos = Math.abs(Math.cos(rotRad));
+        const absSin = Math.abs(Math.sin(rotRad));
+        const bboxW = videoW * absCos + videoH * absSin;
+        const bboxH = videoW * absSin + videoH * absCos;
+        const fitScale = Math.min(baseW / bboxW, baseH / bboxH);
+        const drawW = videoW * fitScale;
+        const drawH = videoH * fitScale;
         const offsetX = (DRAW_CONFIG.canvasW - drawW) / 2;
         const offsetY = (DRAW_CONFIG.canvasH - drawH) / 2;
 
@@ -362,12 +517,16 @@ export class CameraManager {
         const tempCanvas = document.createElement('canvas');
         const tempCtx = tempCanvas.getContext('2d');
         const rotation = state.cameraRotation || 0;
-        if (rotation % 180 === 0) {
-            tempCanvas.width = videoW;
-            tempCanvas.height = videoH;
-        } else {
-            tempCanvas.width = videoH;
-            tempCanvas.height = videoW;
+        const rotRad = rotation * Math.PI / 180;
+        const absCos = Math.abs(Math.cos(rotRad));
+        const absSin = Math.abs(Math.sin(rotRad));
+        tempCanvas.width = Math.max(1, Math.round(videoW * absCos + videoH * absSin));
+        tempCanvas.height = Math.max(1, Math.round(videoW * absSin + videoH * absCos));
+        // 非 90° 整数倍时四个角会露出空白，用白色填充更接近纸张观感
+        const is_exact_90 = Math.abs(((rotation % 90) + 90) % 90) < 0.001;
+        if (!is_exact_90) {
+            tempCtx.fillStyle = '#ffffff';
+            tempCtx.fillRect(0, 0, tempCanvas.width, tempCanvas.height);
         }
         tempCtx.save();
         tempCtx.translate(tempCanvas.width / 2, tempCanvas.height / 2);
@@ -380,7 +539,19 @@ export class CameraManager {
         const c = state.camera_contrast ?? 1.4;
         const g = state.camera_grayscale ?? 0;
         const captureFilter = `brightness(${Math.max(0, 1 + b / 100)}) contrast(${Math.max(0, c)}) grayscale(${Math.max(0, Math.min(1, g))})`;
-        const rawDataUrl = tempCanvas.toDataURL('image/png');
+        // 内存相册里存"未旋转"的原帧：旋转角度作为元数据记在图片条目上，
+        // 这样拍照后仍能把这张图转到任意角度，也不会与拍照时已烘焙的角度重复叠加。
+        // （落盘的那份 bakeDataUrl 仍然烘焙了旋转/滤镜，保证磁盘文件所见即所得）
+        const plainCanvas = document.createElement('canvas');
+        plainCanvas.width = videoW;
+        plainCanvas.height = videoH;
+        const plainCtx = plainCanvas.getContext('2d');
+        if (state.isMirrored) {
+            plainCtx.translate(videoW, 0);
+            plainCtx.scale(-1, 1);
+        }
+        plainCtx.drawImage(video, 0, 0);
+        const rawDataUrl = plainCanvas.toDataURL('image/png');
 
         if (window.__TAURI__) {
             try {
@@ -406,8 +577,10 @@ export class CameraManager {
         img.src = rawDataUrl;
         img.onload = () => {
             const photoName = window.i18n?.format_translate('camera.photoName', { n: state.imageList.length + 1 }) || `拍摄${state.imageList.length + 1}`;
-            this.d.saveImageToList(img, photoName, captureFilter);
+            this.d.saveImageToList(img, photoName, captureFilter, rotation);
             this.d.showSidebarIfHidden();
+            // 照片已在内存中（相册缩略图），无需重新导入即可切换展出
+            this.d.showToast?.(window.i18n?.format_translate('camera.photoSavedHint') || '已拍照，点击左侧缩略图即可展出/批注', 2600);
             console.log('已捕获摄像头画面并保存到图片列表');
         };
         img.onerror = () => console.error('加载拍摄的图片失败');

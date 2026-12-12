@@ -11,9 +11,12 @@ import {
     history_init_manager,
     history_validate_undo,
     history_handle_undo,
+    history_validate_redo,
+    history_handle_redo,
     history_handle_state_change,
     history_trim_undo_front,
     history_peek_undo,
+    history_peek_redo,
     DrawCommand,
     ClearCommand,
     history_state
@@ -2736,6 +2739,25 @@ class DocumentReaderManager {
         this._update_button_status();
     }
 
+    async handle_redo() {
+        if (!history_validate_redo()) return;
+        if (this.is_drawing) return;
+
+        // 检查 redo 栈顶命令所属页面，若与当前页不同则先切换
+        const top_cmd = history_peek_redo();
+        if (top_cmd && typeof top_cmd.page_index === 'number' &&
+            top_cmd.page_index !== this.active_page_index) {
+            this.active_page_index = top_cmd.page_index;
+            this.page_manager.current_index = top_cmd.page_index;
+            await this._scroll_to_page(top_cmd.page_index);
+            this._update_page_indicator();
+            this._sync_page_buttons();
+        }
+
+        await history_handle_redo();
+        this._update_button_status();
+    }
+
     async handle_clear() {
         if (this.is_drawing) return;
 
@@ -2991,6 +3013,8 @@ class DocumentReaderManager {
             }
         });
         if (undo_btn) undo_btn.addEventListener('click', () => this.handle_undo());
+        const redo_btn = document.getElementById('drBtnRedo');
+        if (redo_btn) redo_btn.addEventListener('click', () => this.handle_redo());
 
         // 小黑板按钮：在阅读器上方打开小黑板面板
         const bb_btn = document.getElementById('drBtnBlackboard');
@@ -3908,6 +3932,8 @@ class DocumentReaderManager {
     _update_button_status() {
         const undo_btn = document.getElementById('drBtnUndo');
         if (undo_btn) undo_btn.disabled = !history_validate_undo();
+        const redo_btn = document.getElementById('drBtnRedo');
+        if (redo_btn) redo_btn.disabled = !history_validate_redo();
     }
 }
 
