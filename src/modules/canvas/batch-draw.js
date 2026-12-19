@@ -167,6 +167,26 @@ class RealtimeBatchDrawManager {
         this._overlayCtx = null;
     }
 
+    /**
+     * 为同一绘制表面创建一条独立的临时笔画通道。
+     * 只共享 overlay 画布/上下文和 tileRenderer；笔宽、笔锋、擦除和 rAF 全部独立。
+     * 调用方负责在整轮多指手势结束时对每个通道执行 handle_end/delete_all。
+     */
+    create_lane() {
+        const lane = new RealtimeBatchDrawManager();
+        lane._overlayCanvas = this._overlayCanvas;
+        lane._overlayCtx = this._overlayCtx;
+        lane._overlayDpr = this._overlayDpr;
+        lane._tileRenderer = this._tileRenderer;
+        lane._sync_overlay_transform = this._sync_overlay_transform;
+        lane.frameRateMode = this.frameRateMode;
+        lane.currentFps = this.currentFps;
+        lane.drawInterval = this.drawInterval;
+        lane.eraserShape = this.eraserShape;
+        lane.ellipseMode = this.ellipseMode;
+        return lane;
+    }
+
     /** 缩放期间隐藏 overlay，释放 GPU 合成层 */
     hide_overlay() {
         if (this._overlayCanvas) this._overlayCanvas.style.visibility = 'hidden';

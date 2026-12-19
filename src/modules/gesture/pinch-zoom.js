@@ -32,6 +32,8 @@ export class PinchZoomSource {
         this._startFinger1 = { x: 0, y: 0 };
         this._toleranceSq = 0;
         this._beyondTolerance = false;
+        // 可选运行时闸门：返回 false 时完全忽略新的二指手势。
+        this._canStart = typeof options.canStart === 'function' ? options.canStart : null;
 
         // 批注模式下两指落下的时间间隔阈值（ms）：
         // 间隔 > 此值 → 首指可能是笔画，进入待定状态
@@ -115,6 +117,7 @@ export class PinchZoomSource {
 
     _onInputDown(ev) {
         if (this._isPinching || this._isPending) return;
+        if (this._canStart && !this._canStart()) return;
 
         const count = this._input.activeCount;
 
@@ -183,6 +186,11 @@ export class PinchZoomSource {
     _onInputMove(ev) {
         // 待定状态：两指发生移动 → 启动缩放
         if (this._isPending) {
+            if (this._canStart && !this._canStart()) {
+                this._isPending = false;
+                this._pendingPinchIds = [];
+                return;
+            }
             const events = this._input.activeEvents;
             let f0 = null, f1 = null;
             for (let i = 0; i < events.length; i++) {
@@ -329,6 +337,16 @@ export class PinchZoomSource {
         if (typeof currentDistance !== 'number' || currentDistance <= 0) return;
         this._startDistance = Math.max(currentDistance, PINCH_MIN_DISTANCE);
         this._currentScale = 1;
+    }
+
+    cancelPinch() {
+        if (this._isPending) {
+            this._isPending = false;
+            this._pendingPinchIds = [];
+        }
+        if (this._isPinching) {
+            this._finishPinch(VirtualDeviceType.LostCapture);
+        }
     }
 
     _finishPinch(virtualType) {

@@ -55,6 +55,12 @@ export class DrawingEngine {
         this.cached_draw_line_width = null;
         this.current_pressure = 0.5;
 
+        // 触屏多指通道：每个 pointerId 独立 stroke / batcher / 速度宽度状态。
+        this._lanes = new Map();
+        this._lane_session = [];
+        this._lane_finalizing = false;
+        this._lane_hint_primary_in_use = false;
+
         // 缓存鼠标/触摸位置的 rect（减少 getBoundingClientRect 调用）
         this.draw_canvas_rect = null;
 
@@ -273,6 +279,271 @@ export class DrawingEngine {
             fromX: from_x, fromY: from_y,
             toX: to_x, toY: to_y
         });
+    }
+
+    // ====== 触屏多指通道（批注多笔 / 橡皮多块 / 圈选由黑板按首指路由） ======
+
+    _create_lane_batch() {
+        if (this._lane_session.length === 0 && !this._lane_finalizing) return this.batch_draw;
+        return this.batch_draw.create_lane();
+    }
+
+    _acquire_lane_eraser_hint(lane) {
+        let el;
+        if (!this._lane_hint_primary_in_use && this._eraser_hint) {
+            el = this._eraser_hint;
+            this._lane_hint_primary_in_use = true;
+            lane._primary_hint = true;
+        } else if (this._eraser_hint?.parentNode) {
+            el = document.createElement('div');
+            el.className = 'eraser-hint';
+            el.dataset.lanePointerId = String(lane.pointerId);
+            this._eraser_hint.parentNode.appendChild(el);
+        }
+        if (el) el.classList.add('active');
+        return el;
+    }
+
+    _update_lane_eraser_hint(lane, clientX, clientY) {
+        const el = lane.eraser_hint;
+        if (!el) return;
+        const rect = lane.from_hint_rect || this.coord.get_eraser_hint_rect?.() || this._get_canvas_rect();
+        if (!rect) return;
+        const scale = this._fetch_safe_scale();
+        const size = Math.max(1, (lane.cached_draw_line_width || window.DRAW_CONFIG?.eraserSize || 15) * scale);
+        el.style.width = size + 'px';
+        el.style.height = size + 'px';
+        el.style.left = (clientX - rect.left) + 'px';
+        el.style.top = (clientY - rect.top) + 'px';
+        el.style.transform = 'translate(-50%, -50%)';
+    }
+
+    _hide_lane_eraser_hint(lane) {
+        const el = lane.eraser_hint;
+        if (!el) return;
+        el.classList.remove('active');
+        if (lane._primary_hint) this._lane_hint_primary_in_use = false;
+        else el.remove();
+        lane.eraser_hint = null;
+    }
+
+    start_pointer_stroke(pointerId, clientX, clientY, type) {
+        if (!this._painting_allowed) return null;
+        const existing = this._lanes.get(pointerId);
+        if (existing?.active) return existing;
+        const rect = this._get_canvas_rect();
+        if (!rect) return null;
+        const DRAW_CONFIG = window.DRAW_CONFIG || {};
+        const inv_scale = 1 / this._fetch_safe_scale();
+        const baseEraserSize = DRAW_CONFIG.eraserSize * inv_scale;
+        const stroke = {
+            type,
+            points: [],
+            color: type === 'draw' ? DRAW_CONFIG.penColor : '#000000',
+            lineWidth: type === 'draw' ? DRAW_CONFIG.penWidth * inv_scale : baseEraserSize,
+            eraserSize: baseEraserSize,
+            eraserSizeRaw: DRAW_CONFIG.eraserSize,
+            eraserSpeedEnabled: DRAW_CONFIG.eraserSpeedEnabled,
+            eraserSpeedMinSize: (DRAW_CONFIG.eraserSpeedMinSize || 0) * inv_scale,
+            eraserSpeedMaxSize: (DRAW_CONFIG.eraserSpeedMaxSize || 0) * inv_scale,
+            eraserSpeedFactor: DRAW_CONFIG.eraserSpeedFactor,
+            scale: this.coord.get_scale() || 1,
+            bounds: { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
+            variableWidths: []
+        };
+        const bm = this.batch_draw ? this._create_lane_batch() : null;
+        const line_width = type === 'draw' ? DRAW_CONFIG.penWidth / (this.coord.get_scale() || 1) : DRAW_CONFIG.eraserSize / (this.coord.get_scale() || 1);
+        const lane = {
+            pointerId, active: true, batch: bm, stroke, type, draw_canvas_rect: rect,
+            cached_draw_type: type,
+            cached_draw_color: type === 'draw' ? DRAW_CONFIG.penColor : '#000000',
+            cached_draw_line_width: line_width,
+            eraser_hint: null,
+            last_x: (clientX - rect.left) * inv_scale,
+            last_y: (clientY - rect.top) * inv_scale,
+            _eraser_speed_state: window.__eraserSpeed?.eraser_speed_create_state() ?? null,
+            _last_draw_time: performance.now(), _last_draw_x: null, _last_draw_y: null,
+            _speed_buffer: new Array(5), _speed_buffer_idx: 0, _speed_buffer_count: 0
+        };
+        if (bm) {
+            bm.eraserShape = 'square';
+            bm.batch_draw_init_start();
+        }
+        this._lanes.set(pointerId, lane);
+        this._lane_session.push(lane);
+        this.is_drawing = true;
+        this.current_stroke = stroke;
+        this.cached_draw_type = lane.cached_draw_type;
+        this.cached_draw_color = lane.cached_draw_color;
+        this.cached_draw_line_width = lane.cached_draw_line_width;
+        if (type === 'erase') {
+            lane.eraser_hint = this._acquire_lane_eraser_hint(lane);
+            this._update_lane_eraser_hint(lane, clientX, clientY);
+        }
+        return lane;
+    }
+
+    _save_lane_stroke_point(lane, from_x, from_y, to_x, to_y) {
+        const stroke = lane.stroke;
+        if (!stroke) return;
+        const DRAW_CONFIG = window.DRAW_CONFIG || {};
+        const bounds = stroke.bounds;
+        if (from_x < bounds.minX) bounds.minX = from_x;
+        if (to_x < bounds.minX) bounds.minX = to_x;
+        if (from_y < bounds.minY) bounds.minY = from_y;
+        if (to_y < bounds.minY) bounds.minY = to_y;
+        if (from_x > bounds.maxX) bounds.maxX = from_x;
+        if (to_x > bounds.maxX) bounds.maxX = to_x;
+        if (from_y > bounds.maxY) bounds.maxY = from_y;
+        if (to_y > bounds.maxY) bounds.maxY = to_y;
+        const currentScale = this._fetch_safe_scale();
+        let currentWidth = stroke.lineWidth;
+        if (stroke.type === 'draw') {
+            lane.cached_draw_line_width = DRAW_CONFIG.penWidth / currentScale;
+            currentWidth = lane.cached_draw_line_width;
+        } else if (stroke.type === 'erase' && stroke.eraserSpeedEnabled) {
+            if (lane._eraser_speed_state && window.__eraserSpeed) {
+                currentWidth = window.__eraserSpeed.eraser_speed_update(lane._eraser_speed_state, stroke, to_x, to_y);
+            }
+            lane.cached_draw_line_width = currentWidth;
+        } else if (stroke.type === 'erase') {
+            lane.cached_draw_line_width = DRAW_CONFIG.eraserSize / currentScale;
+            currentWidth = lane.cached_draw_line_width;
+        }
+        stroke.variableWidths.push(currentWidth);
+        stroke.points.push({ fromX: from_x, fromY: from_y, toX: to_x, toY: to_y });
+    }
+
+    move_pointer_stroke(pointerId, clientX, clientY, forceFinal = false) {
+        const lane = this._lanes.get(pointerId);
+        if (!lane || !lane.active || !lane.stroke) return;
+        const rect = lane.draw_canvas_rect || this._get_canvas_rect();
+        const inv = 1 / this._fetch_safe_scale();
+        const x = (clientX - rect.left) * inv;
+        const y = (clientY - rect.top) * inv;
+        const dx = x - lane.last_x;
+        const dy = y - lane.last_y;
+        if (dx * dx + dy * dy > 1 || (forceFinal && (dx !== 0 || dy !== 0))) {
+            this._save_lane_stroke_point(lane, lane.last_x, lane.last_y, x, y);
+            if (lane.batch) {
+                lane.batch.batch_draw_create_command(
+                    lane.cached_draw_type,
+                    lane.last_x, lane.last_y,
+                    x, y,
+                    lane.cached_draw_color,
+                    lane.cached_draw_line_width
+                );
+            }
+            lane.last_x = x;
+            lane.last_y = y;
+        }
+        if (lane.eraser_hint) this._update_lane_eraser_hint(lane, clientX, clientY);
+    }
+
+    async end_pointer_stroke(pointerId, clientX, clientY) {
+        const lane = this._lanes.get(pointerId);
+        if (!lane) return;
+        if (lane.active) {
+            this.move_pointer_stroke(pointerId, clientX, clientY, true);
+            lane.active = false;
+            this._hide_lane_eraser_hint(lane);
+        }
+        if (!this._lane_session.some(l => l.active)) {
+            await this._finalize_lanes(true);
+        }
+    }
+
+    async finish_active_lanes() {
+        if (this._lane_session.length === 0) return;
+        for (const lane of this._lane_session) {
+            if (lane.active) {
+                lane.active = false;
+                this._hide_lane_eraser_hint(lane);
+            }
+        }
+        await this._finalize_lanes(true);
+    }
+
+    /** 同步丢弃进行中的通道（锁被关闭/手势抢占/手掌擦除）。 */
+    discard_active_lanes() {
+        const lanes = this._lane_session.slice();
+        if (lanes.length === 0) return;
+        let had_erase = false;
+        this._lane_session = [];
+        this._lanes.clear();
+        this.is_drawing = false;
+        this.current_stroke = null;
+        for (const lane of lanes) {
+            lane.active = false;
+            this._hide_lane_eraser_hint(lane);
+            if (lane.stroke?.type === 'erase') had_erase = true;
+            try { lane.batch?.batch_draw_delete_all(); } catch (e) { console.warn('[DrawingEngine] 清理通道失败:', e); }
+            lane.batch = null;
+            lane.stroke = null;
+        }
+        if (had_erase) {
+            Promise.resolve(this.coord?.render_all_strokes?.()).catch(e => console.warn('[DrawingEngine] 恢复擦除预览失败:', e));
+        }
+    }
+
+    async _finalize_lanes(commit) {
+        const lanes = this._lane_session.slice();
+        if (lanes.length === 0) return;
+        this._lane_session = [];
+        this._lanes.clear();
+        this.is_drawing = false;
+        this.current_stroke = null;
+        this._lane_finalizing = true;
+        let any_erase = false;
+        try {
+            for (const lane of lanes) {
+                this._hide_lane_eraser_hint(lane);
+                const bm = lane.batch;
+                const stroke = lane.stroke;
+                if (!bm || !stroke) continue;
+                try {
+                    if (commit && stroke.points.length > 0) {
+                        bm.batch_draw_handle_flush();
+                        const penMode = window.get_pen_effect_mode ? window.get_pen_effect_mode() : 'off';
+                        if (penMode === 'limited' && bm._storedWidths.length > 0) {
+                            const baseW = stroke.lineWidth || window.DRAW_CONFIG?.penWidth || 5;
+                            bm._apply_speed_taper(bm._storedWidths, stroke.points, baseW);
+                        }
+                        if (bm._storedWidths && bm._storedWidths.length === stroke.points.length) {
+                            stroke.storedWidths = [...bm._storedWidths];
+                        }
+                    }
+                    if (commit) await bm.batch_draw_handle_end();
+                } finally {
+                    bm.batch_draw_delete_all();
+                }
+            }
+            if (!commit) return;
+            const stroke_history = this.coord.get_stroke_history();
+            if (!stroke_history) return;
+            for (const lane of lanes) {
+                const stroke = lane.stroke;
+                if (!stroke || !stroke.points || stroke.points.length === 0) continue;
+                const hw = Math.max(stroke.lineWidth || 5, stroke.eraserSize || 5) / 2;
+                const raw = stroke.bounds;
+                const sb = raw ? { minX: raw.minX - hw, minY: raw.minY - hw, maxX: raw.maxX + hw, maxY: raw.maxY + hw } : null;
+                const cmd = new DrawCommand({
+                    stroke,
+                    strokeHistoryRef: stroke_history,
+                    redrawFn: () => this.coord.render_all_strokes(sb)
+                });
+                await history_execute_command(cmd, false);
+                if (stroke.type === 'erase') any_erase = true;
+                this.coord.on_stroke_finalized?.(stroke, sb);
+                lane.batch = null;
+                lane.stroke = null;
+            }
+            if (any_erase) await this.coord.render_all_strokes();
+        } catch (e) {
+            console.error('[DrawingEngine] 提交多指笔画失败:', e);
+        } finally {
+            this._lane_finalizing = false;
+        }
     }
 
     async _submit_stroke() {

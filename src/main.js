@@ -24,6 +24,7 @@ import {
 } from './modules/history.js';
 import { DocLoader } from './modules/pdf/document_loader.js';
 import { InputSource, DragTapSource, PinchZoomSource, PinchZoomSourceV2, ZoomWallDamper, TOLERANCE } from './modules/gesture/index.js';
+import { touch_pinch_allowed, touch_pointer_down_action, touch_is_region_owner } from './modules/gesture/touch-intent.js';
 import { CameraManager, camera_format_blob_to_data_url } from './modules/camera/camera.js';
 import { resetContextState, updateContextState } from './modules/canvas/context-state.js';
 import { renderStrokesToContext, getPenEffectMode } from './modules/canvas/stroke-renderer.js';
@@ -714,8 +715,14 @@ let state = {
     isPalmErasing: false,
     savedDrawMode: null,
     palmEraserSize: 60,
-    // 仅本次运行有效：锁定后只禁二指旋转/二指缩放，滚轮和按钮缩放不受影响
-    rotationScaleLocked: false
+    // 触屏防误触锁：默认开启、仅本次运行有效、不读取也不写入个性化设置。
+    // 移动模式始终允许二指旋转/缩放；锁只阻止批注/橡皮/圈选时被二指手势抢占。
+    rotationScaleLocked: true,
+    // 触屏批注按 pointerId 独立：每根手指一笔，各自拥有笔画与预览 batcher。
+    _drawLanes: new Map(),
+    _drawSessionLanes: [],
+    _regionPointerId: null,
+    _drawFinalizing: false
 };
 
 const MAX_PDF_CACHE = 10;
@@ -1876,8 +1883,6 @@ function main_setup_gesture_system() {
         main_cancel_smooth_transform();
 
         if (state.isPalmErasing) return;
-
-        // 缩放中不处理任何状态切换（手掌检测/绘制），直到手势结束重置
         if (state.isScaling) return;
 
         // 只缓存手势开始时"容器"的矩形；画布平移/缩放每帧都在变，
@@ -1889,10 +1894,8 @@ function main_setup_gesture_system() {
         if (window.PointerEvent && DRAW_CONFIG.palmEraserEnabled && ev.originEvent?.pointerType) {
             const palmResult = main_is_palm_pointer(ev.originEvent);
             if (palmResult.isPalm) {
-                if (state.isDrawing) {
-                    state.isDrawing = false;
-                    main_hide_drawing_mode();
-                }
+                if (state._drawSessionLanes.length > 0) main_discard_draw_session();
+                else main_hide_drawing_mode();
                 const size = window.__palmEraser.compute_palm_eraser_size_from_pointer(palmResult.width, palmResult.height);
                 main_start_palm_erase(ev.position.x, ev.position.y, size);
                 return;
@@ -1927,37 +1930,36 @@ function main_setup_gesture_system() {
                 }
 
                 if (isPalm) {
-                    if (state.isDrawing) {
-                        state.isDrawing = false;
-                        main_hide_drawing_mode();
-                    }
+                    if (state._drawSessionLanes.length > 0) main_discard_draw_session();
+                    else main_hide_drawing_mode();
                     main_start_palm_erase(centerX, centerY, DRAW_CONFIG.palmEraserSize);
                     return;
                 }
             }
         }
 
-        // 圈选擦除模式：随手画一条闭合曲线（单指）
-        if (state.drawMode === 'region' && !state.isScaling && input.activeCount < 2) {
-            main_hide_pen_control_panel();
+        // 触屏意图完全由共享策略决定（锁定多指各画各的；解锁后二指优先手势）。
+        const action = touch_pointer_down_action(
+            state.drawMode,
+            state.rotationScaleLocked,
+            input.activeCount
+        );
+        if (action === 'gesture') {
+            // 解锁时二指落下：未完成的试笔属于误触，丢弃并恢复擦除预览，让 pinch 无冲突接管。
+            if (state._drawSessionLanes.length > 0) main_discard_draw_session();
+            main_lasso_erase_cancel();
+            return;
+        }
+        if (action === 'ignore' || action === 'none') return;
+        main_hide_pen_control_panel();
+        if (action === 'region') {
+            state._regionPointerId = ev.id;
             main_lasso_erase_begin(ev.position.x, ev.position.y);
             return;
         }
-
-        // 绘制模式（comment / eraser）
-        if (state.drawMode !== 'move' && !state.isScaling) {
-            main_hide_pen_control_panel();
-            state.isDrawing = true;
-            main_start_drawing_mode();
-            state.cachedInvScale = 1 / main_fetch_safe_scale();
-            const startPt = main_client_to_canvas(ev.position.x, ev.position.y);
-            state.lastX = startPt.x;
-            state.lastY = startPt.y;
-            main_start_stroke(state.drawMode === 'eraser' ? 'erase' : 'draw');
-            if (state.drawMode === 'eraser') {
-                main_show_eraser_hint();
-                main_update_eraser_hint_position(ev.position.x, ev.position.y);
-            }
+        if (action === 'draw') {
+            main_start_draw_lane(ev.id, ev.position.x, ev.position.y,
+                state.drawMode === 'eraser' ? 'erase' : 'draw');
         }
     });
 
@@ -1979,33 +1981,17 @@ function main_setup_gesture_system() {
         state.currentPressure = ev.originEvent?.pressure || 0.5;
 
         if (state.isRegionErasing) {
-            main_lasso_erase_update(ev.position.x, ev.position.y);
+            if (touch_is_region_owner(state._regionPointerId, ev.id)) {
+                main_lasso_erase_update(ev.position.x, ev.position.y);
+            }
             return;
         }
 
-        if (state.drawMode === 'eraser' && state.isDrawing) {
-            main_update_eraser_hint_position(ev.position.x, ev.position.y);
-        }
-
-        if (state.isDrawing && state.drawMode !== 'move') {
-            const pt = main_client_to_canvas(ev.position.x, ev.position.y);
-            const x = pt.x;
-            const y = pt.y;
-
-            const dx = x - state.lastX;
-            const dy = y - state.lastY;
-            if (dx * dx + dy * dy > 1) {
-                main_save_stroke_point(state.lastX, state.lastY, x, y);
-                window.batchDrawManager.batch_draw_create_command(
-                    state.cachedDrawType,
-                    state.lastX, state.lastY,
-                    x, y,
-                    state.cachedDrawColor,
-                    state.cachedDrawLineWidth
-                );
-                state.lastX = x;
-                state.lastY = y;
-            }
+        const lane = state._drawLanes.get(ev.id);
+        if (!lane || !lane.active) return;
+        main_append_lane_point(lane, ev.position.x, ev.position.y, false);
+        if (lane.eraserHint) {
+            main_update_lane_eraser_hint(lane, ev.position.x, ev.position.y);
         }
     });
 
@@ -2031,15 +2017,27 @@ function main_setup_gesture_system() {
             return;
         }
         if (state.isRegionErasing) {
-            main_lasso_erase_update(ev.position.x, ev.position.y);
-            await main_lasso_erase_commit();
+            if (touch_is_region_owner(state._regionPointerId, ev.id)) {
+                main_lasso_erase_update(ev.position.x, ev.position.y);
+                await main_lasso_erase_commit();
+                state._regionPointerId = null;
+            }
+            if (input.activeCount === 0) state._regionPointerId = null;
             return;
         }
-        if (state.isDrawing) {
-            main_flush_last_segment(ev.position.x, ev.position.y);
-            main_hide_drawing_mode();
-            await main_submit_stroke();
-            if (state.drawMode === 'eraser') main_hide_eraser_hint();
+        if (input.activeCount === 0) state._regionPointerId = null;
+        const lane = state._drawLanes.get(ev.id);
+        if (lane) {
+            if (lane.active) {
+                main_append_lane_point(lane, ev.position.x, ev.position.y, true);
+                lane.active = false;
+                main_hide_lane_eraser_hint(lane);
+            }
+            // 只抬起了一部分手指：其余手指继续画；全部抬起后再一起提交，保留各指实时预览。
+            if (!state._drawSessionLanes.some(l => l.active)) {
+                await main_finish_draw_session();
+            }
+            return;
         }
         if (!state.isScaling) {
             dom.canvasWrapper.classList.remove('dragging');
@@ -2093,7 +2091,11 @@ function main_setup_gesture_system() {
 
     // ------- 两指捏合（缩放 + 平移） -------
     const useV2 = DRAW_CONFIG.pinchZoomV2 === true;
-    const pinch = useV2 ? new PinchZoomSourceV2(input) : new PinchZoomSource(input);
+    // 移动模式始终允许；非移动模式由多指批注锁决定（锁开=多指各画各的，锁关=二指优先）。
+    const pinchOptions = {
+        canStart: () => touch_pinch_allowed(state.drawMode, state.rotationScaleLocked)
+    };
+    const pinch = useV2 ? new PinchZoomSourceV2(input, pinchOptions) : new PinchZoomSource(input, pinchOptions);
     window._gesturePinch = pinch;
 
     pinch.onPinchStarted = (ev) => {
@@ -2108,15 +2110,8 @@ function main_setup_gesture_system() {
         state.isDragging = false;
         drag.cancelDrag();
 
-        if (state.isDrawing) {
-            state.isDrawing = false;
-            main_hide_drawing_mode();
-            // flush 最后一段并提交到历史，保留已有批注内容不丢失
-            if (ev.finger0) {
-                main_flush_last_segment(ev.finger0.x, ev.finger0.y);
-            }
-            main_submit_stroke();
-        }
+        // 解锁模式下第二指落下时已丢弃试笔；这里兜底清理任何遗留的未提交通道。
+        if (state._drawSessionLanes.length > 0) main_discard_draw_session();
 
         state.isScaling = true;
         state.startScale = state.scale;
@@ -2158,20 +2153,16 @@ function main_setup_gesture_system() {
 
         if (useV2) {
             // V2: 增量式缩放 + 中点锚点 + 边界阻尼（贴墙吸收噪声，累计越界 2% 才脱离）
-            state.scale = state.rotationScaleLocked
-                ? state.startScale
-                : state._zoomDamper.update(ev.scale);
+            state.scale = state._zoomDamper.update(ev.scale);
             // 中点锚点：保持画布上初始中点位置跟随当前中点
             state.canvasX = ev.centerX - state.startMidCX * state.scale;
             state.canvasY = ev.centerY - state.startMidCY * state.scale;
         } else {
             // V1: 累积式缩放 + finger0 锚点
             const unclampedScale = state.startScale * ev.scale;
-            state.scale = state.rotationScaleLocked
-                ? state.startScale
-                : Math.max(DRAW_CONFIG.minScale, Math.min(maxScale, unclampedScale));
+            state.scale = Math.max(DRAW_CONFIG.minScale, Math.min(maxScale, unclampedScale));
 
-            if (!state.rotationScaleLocked && state.scale !== unclampedScale) {
+            if (state.scale !== unclampedScale) {
                 // 缩放到达边界时同步重置 PinchZoomSource 内部参考距离，
                 // 使后续 ev.scale 相对于当前手指距离而非 pinch 起始距离，
                 // 消除边界处缩放死区（缩放回退时立即响应）
@@ -2190,8 +2181,8 @@ function main_setup_gesture_system() {
         main_update_move_bound();
         main_update_canvas_position();
 
-        // 两指旋转：摄像头预览 + 已保存/导入图片都生效；锁定时完全禁用。
-        if (useV2 && !state.rotationScaleLocked && typeof ev.angleFromStart === 'number') {
+        // 两指旋转：能进入这里说明本次二指已被输入策略允许（移动模式或解锁）。
+        if (useV2 && typeof ev.angleFromStart === 'number') {
             const degFromStart = ev.angleFromStart * 180 / Math.PI;
             if (!state._gestureRotating && Math.abs(degFromStart) > 8) {
                 state._gestureRotating = true;
@@ -2325,6 +2316,7 @@ function main_setup_settings_events() {
         rotSlider.addEventListener('pointercancel', () => { rotPointerDown = false; });
     }
     main_sync_rotation_ui();
+    main_sync_rotation_lock_ui();
 
     // 亮度 / 对比度 / 黑白 控件
     const brightnessEl = document.getElementById('cameraBrightness');
@@ -2457,8 +2449,10 @@ function main_setup_mode_events() {
 async function main_update_mode(mode) {
     const bb = window.blackboardManager;
     if (bb?.is_open) {
-        // 通过 DrawingEngine 提交未完成笔画
-        if (bb.drawing_engine?.is_drawing) {
+        // 通过 DrawingEngine 提交未完成的多指通道（旧单笔路径保持兼容）。
+        if (bb.drawing_engine?._lane_session?.length > 0) {
+            await bb.drawing_engine.finish_active_lanes();
+        } else if (bb.drawing_engine?.is_drawing) {
             bb.drawing_engine.is_drawing = false;
             if (bb.drawing_engine.current_stroke) {
                 await bb.drawing_engine._submit_stroke();
@@ -2504,8 +2498,10 @@ async function main_update_mode(mode) {
         return;
     }
 
-    // 切换模式前提交当前未完成的笔画并重置绘制状态
-    if (state.isDrawing) {
+    // 切换模式前提交当前未完成的笔画并重置绘制状态（含多指通道）。
+    if (state._drawSessionLanes.length > 0) {
+        await main_finish_draw_session({ commit: true });
+    } else if (state.isDrawing) {
         state.isDrawing = false;
         main_hide_drawing_mode();
         await main_submit_stroke();
@@ -3446,29 +3442,51 @@ function main_handle_wheel(e) {
     }
 }
 
-/** 工具栏旋转/缩放锁定：只禁用二指旋转与二指放大缩小；滚轮/按钮缩放不受影响。 */
-function main_toggle_rotation_scale_lock(force) {
-    state.rotationScaleLocked = typeof force === 'boolean' ? force : !state.rotationScaleLocked;
+/** 同步主界面与小黑的“多指批注锁”按钮（默认开启，仅本次运行有效）。 */
+function main_sync_rotation_lock_ui() {
+    const locked = state.rotationScaleLocked === true;
     const btn = document.getElementById('btnRotateLock');
     if (btn) {
-        btn.classList.toggle('active', state.rotationScaleLocked);
-        btn.setAttribute('aria-pressed', state.rotationScaleLocked ? 'true' : 'false');
-        btn.title = state.rotationScaleLocked ? '已锁定二指旋转/缩放（点击解锁）' : '锁定二指旋转/缩放';
+        btn.classList.toggle('active', locked);
+        btn.setAttribute('aria-pressed', locked ? 'true' : 'false');
+        btn.title = locked
+            ? '多指批注锁：已开启（批注/橡皮各指独立；移动时仍可二指旋转/缩放，点击关闭）'
+            : '多指批注锁：已关闭（任何模式下二指都优先旋转/缩放，点击开启）';
     }
     const bbBtn = document.getElementById('bbBtnRotateLock');
     if (bbBtn) {
-        bbBtn.classList.toggle('active', state.rotationScaleLocked);
-        bbBtn.setAttribute('aria-pressed', state.rotationScaleLocked ? 'true' : 'false');
+        bbBtn.classList.toggle('active', locked);
+        bbBtn.setAttribute('aria-pressed', locked ? 'true' : 'false');
+        bbBtn.title = locked
+            ? '多指批注锁：已开启（批注/橡皮各指独立；移动时仍可二指缩放，点击关闭）'
+            : '多指批注锁：已关闭（任何模式下二指都优先缩放，点击开启）';
     }
-    // 若正在两指缩放，立即固定在当前比例；不打断平移。
-    if (state.rotationScaleLocked && state.isScaling) {
-        state.startScale = state.scale;
-        state._zoomDamper?.reset?.(state.scale, DRAW_CONFIG.minScale, DRAW_CONFIG.maxScaleImage);
-        state._gestureRotating = false;
+}
+
+/**
+ * 多指批注锁（默认开启，不写入任何设置，仅本次运行有效）。
+ * 开启：批注/橡皮每指独立，圈选只认真首指；移动模式仍可二指旋转/缩放。
+ * 关闭：批注/橡皮/圈选都让位给二指旋转/缩放。
+ */
+function main_toggle_rotation_scale_lock(force) {
+    const next = typeof force === 'boolean' ? force : !state.rotationScaleLocked;
+    const bb = window.blackboardManager;
+    const mode = bb?.is_open ? bb.draw_mode : state.drawMode;
+    state.rotationScaleLocked = next;
+    if (next && mode !== 'move') {
+        // 非移动模式开锁 -> 锁定：打断正在进行的二指手势，后续触点按多指批注规则处理。
+        if (state.isScaling) window._gesturePinch?.cancelPinch?.();
+        if (bb?.bb_state?.is_scaling) bb._pinch_source?.cancelPinch?.();
     }
-    main_show_toast(state.rotationScaleLocked
-        ? '已锁定：二指旋转和放大缩小已禁用（滚轮/按钮缩放仍可用）'
-        : '已解除二指旋转/缩放锁定', 2000);
+    if (!next) {
+        // 关闭锁定：当前未提交的多指试笔立即丢弃，二指旋转/缩放获得最高优先级。
+        if (state._drawSessionLanes?.length) main_discard_draw_session();
+        bb?.drawing_engine?.discard_active_lanes?.();
+    }
+    main_sync_rotation_lock_ui();
+    main_show_toast(next
+        ? '多指批注锁已开启：批注/橡皮各指独立，移动时仍可二指旋转缩放'
+        : '多指批注锁已关闭：任何模式都优先识别二指旋转缩放', 2200);
     return state.rotationScaleLocked;
 }
 
@@ -3560,6 +3578,251 @@ function main_update_canvas_transform_smooth(targetX, targetY, targetScale, dura
     }, duration);
 }
 
+// ===== 触屏多指批注通道 =====
+// 每个 pointerId 拥有独立的 stroke / 实时 batcher / 速度宽度状态；一次手势的所有通道
+// 在最后一指抬起后一起提交。这样多指画笔与多指橡皮互不覆盖，也不会生成跨指连线。
+
+let _main_lane_hint_primary_in_use = false;
+
+function main_create_draw_lane_batch() {
+    // 没有其他通道且不在收尾时复用全局主 batcher，保持单指路径与旧行为一致。
+    if (state._drawSessionLanes.length === 0 && !state._drawFinalizing) return batchDrawManager;
+    return batchDrawManager.create_lane();
+}
+
+function main_acquire_lane_eraser_hint(lane) {
+    let el;
+    if (!_main_lane_hint_primary_in_use && dom.eraserHint) {
+        el = dom.eraserHint;
+        _main_lane_hint_primary_in_use = true;
+        lane._primaryEraserHint = true;
+    } else if (dom.canvasContainer) {
+        el = document.createElement('div');
+        el.className = 'eraser-hint';
+        el.dataset.lanePointerId = String(lane.pointerId);
+        dom.canvasContainer.appendChild(el);
+    }
+    if (!el) return null;
+    el.classList.add('active');
+    el.style.transform = 'translate(-50%, -50%)';
+    return el;
+}
+
+function main_update_lane_eraser_hint(lane, clientX, clientY) {
+    const el = lane.eraserHint;
+    if (!el) return;
+    const rect = lane.drawRect || main_get_input_container_rect();
+    const scale = state.scale || 1;
+    const hintSize = Math.max(1, (lane.cachedDrawLineWidth || DRAW_CONFIG.eraserSize) * scale);
+    el.style.left = `${clientX - rect.left}px`;
+    el.style.top = `${clientY - rect.top}px`;
+    el.style.width = `${hintSize}px`;
+    el.style.height = `${hintSize}px`;
+    el.style.transform = 'translate(-50%, -50%)';
+}
+
+function main_hide_lane_eraser_hint(lane) {
+    const el = lane.eraserHint;
+    if (!el) return;
+    el.classList.remove('active');
+    if (lane._primaryEraserHint) {
+        _main_lane_hint_primary_in_use = false;
+    } else {
+        el.remove();
+    }
+    lane.eraserHint = null;
+}
+
+function main_start_draw_lane(pointerId, clientX, clientY, type) {
+    const existing = state._drawLanes.get(pointerId);
+    if (existing?.active) return existing;
+    const bm = main_create_draw_lane_batch();
+    const invScale = 1 / main_fetch_safe_scale();
+    const baseEraserSize = DRAW_CONFIG.eraserSize * invScale;
+    const stroke = {
+        type,
+        points: [],
+        color: type === 'draw' ? DRAW_CONFIG.penColor : '#000000',
+        lineWidth: (type === 'draw' ? DRAW_CONFIG.penWidth : DRAW_CONFIG.eraserSize) * invScale,
+        eraserSize: baseEraserSize,
+        eraserSizeRaw: DRAW_CONFIG.eraserSize,
+        eraserShape: 'square',
+        ...(window.__eraserSpeed ? window.__eraserSpeed.eraser_speed_build_config(DRAW_CONFIG, invScale) : { eraserSpeedEnabled: false }),
+        scale: state.scale,
+        bounds: { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
+        variableWidths: []
+    };
+    const lane = {
+        pointerId,
+        active: true,
+        batch: bm,
+        stroke,
+        type,
+        drawRect: state.drawCanvasRect || main_get_input_container_rect(),
+        cachedDrawType: type,
+        cachedDrawColor: type === 'draw' ? DRAW_CONFIG.penColor : '#000000',
+        cachedDrawLineWidth: type === 'draw' ? DRAW_CONFIG.penWidth * invScale : baseEraserSize,
+        eraserSpeedState: window.__eraserSpeed?.eraser_speed_create_state() ?? null,
+        eraserHint: null,
+        lastX: 0,
+        lastY: 0
+    };
+    const s = state.scale || 1;
+    lane.lastX = (clientX - lane.drawRect.left - state.canvasX) / s;
+    lane.lastY = (clientY - lane.drawRect.top - state.canvasY) / s;
+    lane.batch.eraserShape = stroke.eraserShape;
+    lane.batch.batch_draw_init_start();
+    state._drawLanes.set(pointerId, lane);
+    state._drawSessionLanes.push(lane);
+    state.isDrawing = true;
+    state.cachedInvScale = invScale;
+    main_start_drawing_mode();
+    if (type === 'erase') {
+        lane.eraserHint = main_acquire_lane_eraser_hint(lane);
+        main_update_lane_eraser_hint(lane, clientX, clientY);
+    }
+    return lane;
+}
+
+function main_save_lane_stroke_point(lane, fromX, fromY, toX, toY) {
+    const stroke = lane.stroke;
+    if (!stroke) return;
+    const bounds = stroke.bounds;
+    if (fromX < bounds.minX) bounds.minX = fromX;
+    if (toX < bounds.minX) bounds.minX = toX;
+    if (fromY < bounds.minY) bounds.minY = fromY;
+    if (toY < bounds.minY) bounds.minY = toY;
+    if (fromX > bounds.maxX) bounds.maxX = fromX;
+    if (toX > bounds.maxX) bounds.maxX = toX;
+    if (fromY > bounds.maxY) bounds.maxY = fromY;
+    if (toY > bounds.maxY) bounds.maxY = toY;
+
+    let currentWidth = stroke.lineWidth;
+    const currentScale = main_fetch_safe_scale();
+    if (stroke.type === 'draw') {
+        lane.cachedDrawLineWidth = DRAW_CONFIG.penWidth / currentScale;
+        currentWidth = lane.cachedDrawLineWidth;
+    } else if (stroke.eraserSpeedEnabled && lane.eraserSpeedState && window.__eraserSpeed) {
+        currentWidth = window.__eraserSpeed.eraser_speed_update(lane.eraserSpeedState, stroke, toX, toY);
+        lane.cachedDrawLineWidth = currentWidth;
+    } else {
+        lane.cachedDrawLineWidth = DRAW_CONFIG.eraserSize / currentScale;
+        currentWidth = lane.cachedDrawLineWidth;
+    }
+    stroke.variableWidths.push(currentWidth);
+    stroke.points.push({ fromX, fromY, toX, toY });
+}
+
+function main_append_lane_point(lane, clientX, clientY, forceFinal) {
+    if (!lane || !lane.active || !lane.stroke) return;
+    const rect = lane.drawRect || main_get_input_container_rect();
+    const s = main_fetch_safe_scale();
+    const x = (clientX - rect.left - state.canvasX) / s;
+    const y = (clientY - rect.top - state.canvasY) / s;
+    const dx = x - lane.lastX;
+    const dy = y - lane.lastY;
+    if (dx * dx + dy * dy > 1 || (forceFinal && (dx !== 0 || dy !== 0))) {
+        main_save_lane_stroke_point(lane, lane.lastX, lane.lastY, x, y);
+        lane.batch.batch_draw_create_command(
+            lane.cachedDrawType,
+            lane.lastX, lane.lastY,
+            x, y,
+            lane.cachedDrawColor,
+            lane.cachedDrawLineWidth
+        );
+        lane.lastX = x;
+        lane.lastY = y;
+    }
+}
+
+/**
+ * 结束当前整轮多指笔画。默认提交；commit=false 时丢弃未完成预览（仅用于手掌/手势抢占）。
+ */
+async function main_finish_draw_session({ commit = true } = {}) {
+    const lanes = state._drawSessionLanes.slice();
+    if (lanes.length === 0) return;
+    state._drawSessionLanes = [];
+    state._drawLanes.clear();
+    state.isDrawing = false;
+    main_hide_drawing_mode();
+    state.currentStroke = null;
+    state._drawFinalizing = true;
+    try {
+        for (const lane of lanes) {
+            main_hide_lane_eraser_hint(lane);
+            const bm = lane.batch;
+            if (!bm) continue;
+            try {
+                if (commit && lane.stroke && lane.stroke.points.length > 0) {
+                    bm.batch_draw_handle_flush();
+                    const penMode = window.get_pen_effect_mode ? window.get_pen_effect_mode() : 'off';
+                    if (penMode === 'limited' && bm._storedWidths.length > 0) {
+                        const baseW = lane.stroke.lineWidth || DRAW_CONFIG.penWidth || 5;
+                        bm._apply_speed_taper(bm._storedWidths, lane.stroke.points, baseW);
+                    }
+                    if (bm._storedWidths && bm._storedWidths.length === lane.stroke.points.length) {
+                        lane.stroke.storedWidths = [...bm._storedWidths];
+                    }
+                }
+                if (commit) await bm.batch_draw_handle_end();
+            } finally {
+                bm.batch_draw_delete_all();
+            }
+        }
+        if (!commit) return;
+        for (const lane of lanes) {
+            const stroke = lane.stroke;
+            if (!stroke || !stroke.points || stroke.points.length === 0) continue;
+            const halfWidth = Math.max(stroke.lineWidth || 5, stroke.eraserSize || 5) / 2;
+            const b = stroke.bounds;
+            const strokeBounds = {
+                minX: b.minX - halfWidth, minY: b.minY - halfWidth,
+                maxX: b.maxX + halfWidth, maxY: b.maxY + halfWidth
+            };
+            const cmd = new DrawCommand({
+                stroke,
+                strokeHistoryRef: state.strokeHistory,
+                redrawFn: () => main_render_all_strokes(strokeBounds)
+            });
+            await history_execute_command(cmd, false);
+            if (stroke.type === 'erase') {
+                if (window.tileRenderer) await main_render_all_strokes(strokeBounds);
+            } else if (window.tileRenderer) {
+                await window.tileRenderer.add_stroke(stroke);
+            }
+            lane.batch = null;
+            lane.stroke = null;
+        }
+    } catch (e) {
+        console.error('[multi-stroke] 提交多指笔画失败:', e);
+    } finally {
+        state._drawFinalizing = false;
+    }
+}
+
+/** 同步丢弃本轮所有未提交通道，并清掉实时预览（擦除预览通过历史重绘恢复）。 */
+function main_discard_draw_session() {
+    const lanes = state._drawSessionLanes.slice();
+    if (lanes.length === 0) return;
+    let had_eraser_preview = false;
+    state._drawSessionLanes = [];
+    state._drawLanes.clear();
+    state.isDrawing = false;
+    state.currentStroke = null;
+    main_hide_drawing_mode();
+    for (const lane of lanes) {
+        lane.active = false;
+        main_hide_lane_eraser_hint(lane);
+        if (lane.stroke?.type === 'erase') had_eraser_preview = true;
+        try { lane.batch?.batch_draw_delete_all(); } catch (e) { console.warn('[multi-stroke] 清理通道失败:', e); }
+        lane.batch = null;
+        lane.stroke = null;
+    }
+    if (had_eraser_preview && window.tileRenderer) {
+        Promise.resolve(main_render_all_strokes()).catch(e => console.warn('[multi-stroke] 恢复擦除预览失败:', e));
+    }
+}
+
 // 撤销功能 - 混合方案：路径记录 + ImageData 压缩
 function main_start_stroke(type, eraserShape) {
     const invScale = 1 / main_fetch_safe_scale();
@@ -3629,6 +3892,10 @@ function main_save_stroke_point(fromX, fromY, toX, toY) {
 }
 
 async function main_submit_stroke() {
+    if (state._drawSessionLanes.length > 0) {
+        await main_finish_draw_session({ commit: true });
+        return;
+    }
     if (state.currentStroke && state.currentStroke.points.length > 0) {
         // 强制刷新待处理命令，确保 _storedWidths 包含所有段的线宽
         batchDrawManager.batch_draw_handle_flush();
@@ -4022,6 +4289,7 @@ function main_lasso_erase_update(clientX, clientY) {
 
 function main_lasso_erase_cancel() {
     state.isRegionErasing = false;
+    state._regionPointerId = null;
     state.lassoDirty = false;
     _lasso_raw_points.length = 0;
     _lasso_calib = null;
@@ -6123,6 +6391,10 @@ window.main_set_current_image_rotation = main_set_current_image_rotation;
 window.main_rotate_selected_image_by = main_rotate_selected_image_by;
 window.main_update_image_rotation_transform = main_update_image_rotation_transform;
 window.main_sync_rotation_ui = main_sync_rotation_ui;
+window.main_sync_rotation_lock_ui = main_sync_rotation_lock_ui;
+window.main_toggle_rotation_scale_lock = main_toggle_rotation_scale_lock;
+window.main_discard_draw_session = main_discard_draw_session;
+window.main_finish_draw_session = main_finish_draw_session;
 window.main_load_session_from_disk = main_load_session_from_disk;
 window.main_show_load_database_dialog = main_show_load_database_dialog;
 window.StrokeQuadTree = StrokeQuadTree;

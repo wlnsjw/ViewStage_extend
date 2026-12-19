@@ -5,6 +5,7 @@
  */
 
 import { InputSource, PinchZoomSource, PinchZoomSourceV2, ZoomWallDamper, VirtualDeviceType } from '../gesture/index.js';
+import { touch_pinch_allowed, touch_pointer_down_action, touch_is_region_owner } from '../gesture/touch-intent.js';
 import { BlackboardPageManager } from './blackboard-page.js';
 import { DrawingEngine } from './drawing-engine.js';
 import { history_state, history_validate_undo, history_validate_redo, history_reset_executing, history_execute_command, DrawCommand } from '../history.js';
@@ -80,6 +81,7 @@ class BlackboardManager {
         // gesture 模块实例
         this._input_source = null;
         this._pinch_source = null;
+        this._region_pointer_id = null;
 
         /** @type {DrawingEngine|null} */
         this.drawing_engine = null;
@@ -598,7 +600,7 @@ class BlackboardManager {
 
         this._switch_toolbar(true);
         this._sync_hide_text();
-        document.getElementById('bbBtnRotateLock')?.classList.toggle('active', !!window.state?.rotationScaleLocked);
+        window.main_sync_rotation_lock_ui?.();
 
         if (window.main_update_mode) {
             await window.main_update_mode('comment');
@@ -649,8 +651,10 @@ class BlackboardManager {
         this.bb_state.is_scaling = false;
         this.bb_state.is_dragging = false;
 
-        // 通过 DrawingEngine 提交未完成的笔画
-        if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
+        // 通过 DrawingEngine 提交未完成的多指通道（旧单笔路径由 _submit_stroke 兼容）。
+        if (this.drawing_engine._lane_session?.length > 0) {
+            await this.drawing_engine.finish_active_lanes();
+        } else if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
             await this.drawing_engine._submit_stroke();
         }
         this.drawing_engine._hide_eraser_hint();
@@ -743,57 +747,52 @@ class BlackboardManager {
                     }
 
                     if (isPalm) {
-                        if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
-                            this.drawing_engine.is_drawing = false;
-                            await this.drawing_engine._submit_stroke();
-                        }
+                        this.drawing_engine.discard_active_lanes();
                         this.drawing_engine._start_palm_erase(centerX, centerY, window.DRAW_CONFIG?.palmEraserSize || 60);
                         return;
                     }
                 }
             }
 
-            // 多指触摸时跳过首指以外的输入（留给 PinchZoomSource 处理）
-            if (input.activeCount > 1) return;
-
-            // 拖拽平移（move 模式）
             if (this.draw_mode === 'move') {
-                this.bb_state.is_dragging = true;
-                this.bb_state.start_drag_x = ev.position.x - this.bb_state.canvas_x;
-                this.bb_state.start_drag_y = ev.position.y - this.bb_state.canvas_y;
-                this._last_canvas_x = this.bb_state.canvas_x;
-                this._last_canvas_y = this.bb_state.canvas_y;
-                this._gesture_vx = 0;
-                this._gesture_vy = 0;
-                this._touch_enable_gpu();
+                if (input.activeCount === 1) {
+                    this.bb_state.is_dragging = true;
+                    this.bb_state.start_drag_x = ev.position.x - this.bb_state.canvas_x;
+                    this.bb_state.start_drag_y = ev.position.y - this.bb_state.canvas_y;
+                    this._last_canvas_x = this.bb_state.canvas_x;
+                    this._last_canvas_y = this.bb_state.canvas_y;
+                    this._gesture_vx = 0;
+                    this._gesture_vy = 0;
+                    this._touch_enable_gpu();
+                }
                 return;
             }
 
-            // 圈选擦除：单指画一条任意曲线（与主画面同样的随手圈选）
-            if (this.draw_mode === 'region' && input.activeCount === 1) {
+            const action = touch_pointer_down_action(
+                this.draw_mode,
+                window.state?.rotationScaleLocked === true,
+                input.activeCount
+            );
+            if (action === 'gesture') {
+                // 解锁：第二指落下即丢弃试笔/圈选，让 PinchZoomSource 优先接管。
+                this.drawing_engine.discard_active_lanes();
+                this._cancel_region_erase();
+                return;
+            }
+            if (action === 'ignore' || action === 'none') return;
+
+            if (action === 'region') {
                 if (!this.drawing_engine?._painting_allowed) return;
-                const cx = ev.originEvent?.clientX ?? ev.position.x;
-                const cy = ev.originEvent?.clientY ?? ev.position.y;
-                this._start_region_erase(cx, cy);
+                this._region_pointer_id = ev.id;
+                this._start_region_erase(ev.position.x, ev.position.y);
                 return;
             }
 
-            // PointerEvent / MouseEvent 路径 → 委托 DrawingEngine
-            if (window.PointerEvent || ev.originEvent?.type === 'mousedown') {
-                this.drawing_engine.handle_pointer_down(ev.originEvent);
-                return;
-            }
-
-            // TouchEvent 路径（非 PointerEvent）：单指绘制
-            if (!window.PointerEvent && ev.originEvent?.touches?.length === 1) {
-                this.drawing_engine.draw_canvas_rect = this._get_canvas_rect();
-                if (!this.drawing_engine.draw_canvas_rect) return;
-                this.drawing_engine.is_drawing = true;
-                const inv = this.bb_state.cached_inv_scale;
-                const touch = ev.originEvent.touches[0];
-                this.drawing_engine.last_x = (touch.clientX - this.drawing_engine.draw_canvas_rect.left) * inv;
-                this.drawing_engine.last_y = (touch.clientY - this.drawing_engine.draw_canvas_rect.top) * inv;
-                this.drawing_engine._start_stroke(this.draw_mode === 'comment' ? 'draw' : 'erase');
+            if (action === 'draw') {
+                this.drawing_engine.start_pointer_stroke(
+                    ev.id, ev.position.x, ev.position.y,
+                    this.draw_mode === 'eraser' ? 'erase' : 'draw'
+                );
             }
         });
 
@@ -801,7 +800,9 @@ class BlackboardManager {
             if (!this.is_open) return;
 
             if (this._region_erasing) {
-                this._update_region_erase(ev.originEvent?.clientX ?? ev.position.x, ev.originEvent?.clientY ?? ev.position.y);
+                if (touch_is_region_owner(this._region_pointer_id, ev.id)) {
+                    this._update_region_erase(ev.position.x, ev.position.y);
+                }
                 return;
             }
 
@@ -830,19 +831,10 @@ class BlackboardManager {
                 return;
             }
 
-            if (this.draw_mode === 'eraser') {
-                this.drawing_engine._update_eraser_hint_position(ev.position.x, ev.position.y);
-            }
-
-            // PointerEvent / MouseEvent 路径
-            if (window.PointerEvent || ev.originEvent?.type === 'mousemove') {
-                this.drawing_engine.handle_pointer_move(ev.originEvent);
+            const lane = this.drawing_engine._lanes.get(ev.id);
+            if (lane && lane.active) {
+                this.drawing_engine.move_pointer_stroke(ev.id, ev.position.x, ev.position.y);
                 return;
-            }
-
-            // TouchEvent 路径
-            if (!window.PointerEvent && ev.originEvent?.touches?.length === 1 && this.drawing_engine.is_drawing) {
-                this.drawing_engine._handle_single_touch_draw(ev.originEvent.touches[0]);
             }
         });
 
@@ -850,8 +842,11 @@ class BlackboardManager {
             if (!this.is_open) return;
 
             if (this._region_erasing) {
-                this._update_region_erase(ev.originEvent?.clientX ?? ev.position.x, ev.originEvent?.clientY ?? ev.position.y);
-                await this._commit_region_erase();
+                if (touch_is_region_owner(this._region_pointer_id, ev.id)) {
+                    this._update_region_erase(ev.position.x, ev.position.y);
+                    await this._commit_region_erase();
+                }
+                if (input.activeCount === 0) this._region_pointer_id = null;
                 return;
             }
 
@@ -878,25 +873,19 @@ class BlackboardManager {
                 return;
             }
 
-            // PointerEvent / MouseEvent 路径
-            if (window.PointerEvent || ev.originEvent?.type === 'mouseup') {
-                await this.drawing_engine.handle_pointer_up(ev.originEvent);
+            const lane = this.drawing_engine._lanes.get(ev.id);
+            if (lane) {
+                await this.drawing_engine.end_pointer_stroke(ev.id, ev.position.x, ev.position.y);
                 return;
-            }
-
-            // TouchEvent 路径
-            if (!window.PointerEvent) {
-                if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
-                    this.drawing_engine.is_drawing = false;
-                    this.drawing_engine.draw_canvas_rect = null;
-                    await this.drawing_engine._submit_stroke();
-                }
             }
         });
 
         // ====== 两指捏合缩放 ======
         const bbUseV2 = window.DRAW_CONFIG?.pinchZoomV2 === true;
-        const pinch = bbUseV2 ? new PinchZoomSourceV2(input) : new PinchZoomSource(input);
+        const bbPinchOptions = {
+            canStart: () => this.is_open && touch_pinch_allowed(this.draw_mode, window.state?.rotationScaleLocked === true)
+        };
+        const pinch = bbUseV2 ? new PinchZoomSourceV2(input, bbPinchOptions) : new PinchZoomSource(input, bbPinchOptions);
         this._pinch_source = pinch;
 
         pinch.onPinchStarted = (ev) => {
@@ -913,16 +902,8 @@ class BlackboardManager {
             const s = this.bb_state;
             s.cached_inv_scale = 1 / this._fetch_safe_scale();
 
-            // 取消当前笔画
-            if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
-                this.drawing_engine.is_drawing = false;
-                if (this.drawing_engine.current_stroke) {
-                    this.drawing_engine._submit_stroke();
-                }
-                if (this.drawing_engine.batch_draw) {
-                    this.drawing_engine.batch_draw.batch_draw_delete_all();
-                }
-            }
+            // 解锁手势已优先；丢弃任何尚未提交的多指试笔及其预览。
+            this.drawing_engine.discard_active_lanes();
 
             s.is_dragging = false;
             s.is_scaling = true;
@@ -966,15 +947,15 @@ class BlackboardManager {
 
             if (bbUseV2) {
                 // V2: 增量式缩放 + 中点锚点 + 边界阻尼（贴墙吸收噪声，累计越界 2% 才脱离）
-                s.scale = window.state?.rotationScaleLocked ? s.start_scale : this._bb_zoom_damper.update(ev.scale);
+                s.scale = this._bb_zoom_damper.update(ev.scale);
                 s.canvas_x = ev.centerX - s.start_mid_cx * s.scale;
                 s.canvas_y = ev.centerY - s.start_mid_cy * s.scale;
             } else {
                 // V1: 累积式缩放 + finger0 锚点
                 const unclamped_s = s.start_scale * ev.scale;
-                s.scale = window.state?.rotationScaleLocked ? s.start_scale : Math.max(min_scale, Math.min(max_scale, unclamped_s));
+                s.scale = Math.max(min_scale, Math.min(max_scale, unclamped_s));
 
-                if (!window.state?.rotationScaleLocked && s.scale !== unclamped_s) {
+                if (s.scale !== unclamped_s) {
                     const fdx = ev.finger0.x - ev.finger1.x;
                     const fdy = ev.finger0.y - ev.finger1.y;
                     this._pinch_source.resetScaleReference(Math.sqrt(fdx * fdx + fdy * fdy));
@@ -1148,6 +1129,7 @@ class BlackboardManager {
 
     _cancel_region_erase() {
         this._region_erasing = false;
+        this._region_pointer_id = null;
         this._region_points = [];
         if (this._region_render_raf) { cancelAnimationFrame(this._region_render_raf); this._region_render_raf = 0; }
         // 预览层常驻复用，只清空折线，不再 remove/append。
@@ -1207,17 +1189,13 @@ class BlackboardManager {
     }
 
     _toggle_rotation_scale_lock() {
+        if (window.main_toggle_rotation_scale_lock) {
+            return window.main_toggle_rotation_scale_lock();
+        }
         if (window.state) window.state.rotationScaleLocked = !window.state.rotationScaleLocked;
         else this._rotation_scale_locked = !this._rotation_scale_locked;
-        const locked = window.state ? window.state.rotationScaleLocked : this._rotation_scale_locked;
-        for (const id of ['btnRotateLock', 'bbBtnRotateLock']) {
-            const el = document.getElementById(id);
-            if (el) {
-                el.classList.toggle('active', locked);
-                el.setAttribute('aria-pressed', locked ? 'true' : 'false');
-            }
-        }
-        window.main_show_toast?.(locked ? '已锁定：二指缩放已禁用（滚轮/按钮缩放仍可用）' : '已解除二指缩放锁定', 2000);
+        window.main_sync_rotation_lock_ui?.();
+        return window.state ? window.state.rotationScaleLocked : this._rotation_scale_locked;
     }
 
     setup_toolbar_events() {
@@ -1444,6 +1422,9 @@ class BlackboardManager {
 
     async handle_page_nav_prev() {
         if (this.drawing_engine.is_drawing) return;
+        if (this.drawing_engine._lane_session?.length > 0) {
+            await this.drawing_engine.finish_active_lanes();
+        }
         if (this.drawing_engine.current_stroke) {
             await this.drawing_engine._submit_stroke();
         }
@@ -1458,6 +1439,9 @@ class BlackboardManager {
 
     async handle_page_nav_next() {
         if (this.drawing_engine.is_drawing) return;
+        if (this.drawing_engine._lane_session?.length > 0) {
+            await this.drawing_engine.finish_active_lanes();
+        }
         if (this.drawing_engine.current_stroke) {
             await this.drawing_engine._submit_stroke();
         }
@@ -1472,6 +1456,9 @@ class BlackboardManager {
 
     async handle_page_add() {
         if (this.drawing_engine.is_drawing) return;
+        if (this.drawing_engine._lane_session?.length > 0) {
+            await this.drawing_engine.finish_active_lanes();
+        }
         if (this.drawing_engine.current_stroke) {
             await this.drawing_engine._submit_stroke();
         }
@@ -1559,7 +1546,9 @@ class BlackboardManager {
         this._teardown_gesture();
 
         if (this.drawing_engine) {
-            if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
+            if (this.drawing_engine._lane_session?.length > 0) {
+                await this.drawing_engine.finish_active_lanes();
+            } else if (this.drawing_engine.is_drawing || this.drawing_engine.current_stroke) {
                 await this.drawing_engine._submit_stroke();
             }
             this.drawing_engine.destroy();

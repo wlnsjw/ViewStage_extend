@@ -51,6 +51,8 @@ export class PinchZoomSourceV2 {
         this._startMidY = 0;
         this._toleranceSq = 0;
         this._beyondTolerance = false;
+        // 可选运行时闸门：返回 false 时完全忽略新的二指手势（含稍后转待定的路径）。
+        this._canStart = typeof options.canStart === 'function' ? options.canStart : null;
 
         this._startDelayMs = 0;
         this._firstFingerTime = 0;
@@ -93,6 +95,10 @@ export class PinchZoomSourceV2 {
     }
 
     cancelPinch() {
+        if (this._isPending) {
+            this._isPending = false;
+            this._pendingPinchIds = [];
+        }
         if (this._isPinching) {
             this._finishPinch(VirtualDeviceType.LostCapture);
         }
@@ -117,6 +123,7 @@ export class PinchZoomSourceV2 {
 
     _onInputDown(ev) {
         if (this._isPinching || this._isPending) return;
+        if (this._canStart && !this._canStart()) return;
 
         const count = this._input.activeCount;
 
@@ -183,6 +190,11 @@ export class PinchZoomSourceV2 {
 
     _onInputMove(ev) {
         if (this._isPending) {
+            if (this._canStart && !this._canStart()) {
+                this._isPending = false;
+                this._pendingPinchIds = [];
+                return;
+            }
             const events = this._input.activeEvents;
             let f0 = null, f1 = null;
             for (let i = 0; i < events.length; i++) {
@@ -237,6 +249,10 @@ export class PinchZoomSourceV2 {
     _emit_pinch_frame() {
         this._emitRafId = null;
         if (!this._isPinching) return;
+        if (this._canStart && !this._canStart()) {
+            this._finishPinch(VirtualDeviceType.LostCapture);
+            return;
+        }
         if (this._input.activeCount < 2) return;
 
         const events = this._input.activeEvents;
