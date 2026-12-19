@@ -29,6 +29,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 
 
@@ -73,43 +74,276 @@ fn dir_is_writable(dir: &std::path::Path) -> bool {
     ok
 }
 
-/// 兜底根目录候选：exe 同级 ViewStage-data → %PUBLIC%\ViewStage-data → 临时目录
-fn dir_fetch_fallback_roots() -> Vec<std::path::PathBuf> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(exe_dir) = std::env::current_exe()
+/// 所有软件数据强制放在 exe 同级的 ViewStage-data 中（不再落 AppData / PUBLIC / TEMP）。
+/// 用户 Pictures 目录只用于导出和拍照图片，不在此根目录内。
+fn portable_data_root() -> std::path::PathBuf {
+    std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    {
-        roots.push(exe_dir.join("ViewStage-data"));
-    }
-    if let Ok(public) = std::env::var("PUBLIC") {
-        roots.push(std::path::PathBuf::from(public).join("ViewStage-data"));
-    }
-    roots.push(std::env::temp_dir().join("ViewStage-data"));
-    roots
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("ViewStage-data")
 }
 
-/// 优先返回可写的默认目录，否则依次尝试兜底根目录 + suffix
-fn dir_pick_writable(default: std::path::PathBuf, suffix: &[&str]) -> std::path::PathBuf {
-    if dir_is_writable(&default) {
-        return default;
+/// 兼容旧调用：忽略系统默认目录，始终返回便携根目录 + suffix。
+fn dir_pick_writable(_default: std::path::PathBuf, suffix: &[&str]) -> std::path::PathBuf {
+    let mut cand = portable_data_root();
+    for s in suffix {
+        cand = cand.join(s);
     }
-    for mut cand in dir_fetch_fallback_roots() {
-        for s in suffix {
-            cand = cand.join(s);
-        }
-        if dir_is_writable(&cand) {
-            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!(
-                    "[paths] 默认目录不可写（可能被受控文件夹访问拦截），已改用便携目录: {}",
-                    cand.display()
-                );
+    if !dir_is_writable(&cand) {
+        eprintln!("[paths] 便携数据目录不可写: {}", cand.display());
+    }
+    cand
+}
+
+static SESSION_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+static SESSION_ID: OnceLock<String> = OnceLock::new();
+
+/// 每次启动创建一个永不自动清理的运行会话目录：
+/// `ViewStage-data/sessions/YYYY-MM-DD_HH-MM-SS`（重名时追加 _2、_3…）。
+fn session_ensure_init() -> std::path::PathBuf {
+    if let Some(dir) = SESSION_DIR.get() {
+        return dir.clone();
+    }
+    let sessions_root = portable_data_root().join("sessions");
+    let _ = std::fs::create_dir_all(&sessions_root);
+    let base = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let mut id = base.clone();
+    let mut dir = sessions_root.join(&id);
+    let mut n = 1u32;
+    while dir.exists() && n < 10000 {
+        n += 1;
+        id = format!("{}_{}", base, n);
+        dir = sessions_root.join(&id);
+    }
+    let _ = std::fs::create_dir_all(dir.join("images"));
+    let info = serde_json::json!({
+        "id": id,
+        "createdAt": chrono::Local::now().to_rfc3339(),
+        "appVersion": env!("CARGO_PKG_VERSION"),
+        "formatVersion": 1,
+        "dataRoot": portable_data_root().to_string_lossy(),
+        "sessionDir": dir.to_string_lossy(),
+        "sessionsDir": sessions_root.to_string_lossy(),
+    });
+    let _ = std::fs::write(dir.join("session.json"), serde_json::to_string_pretty(&info).unwrap_or_default());
+    let _ = SESSION_ID.set(id);
+    let _ = SESSION_DIR.set(dir.clone());
+    dir
+}
+
+/// 恢复出厂设置：下次启动最先执行，清空便携数据根目录里的全部软件数据，
+/// 不动用户 Pictures 目录中的照片/导出文件。
+fn handle_pending_factory_reset() {
+    let root = portable_data_root();
+    let marker = root.join(".factory-reset-pending");
+    if !marker.exists() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if entry.file_name() == ".factory-reset-pending" {
+                continue;
             }
-            return cand;
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
         }
     }
-    default
+    let _ = std::fs::remove_file(&marker);
+}
+
+// ==================== 命令行调试控制（仅显式开启） ====================
+// `ViewStage.exe --debug-control` 启动后，在 127.0.0.1 上提供只读状态查询和受限控制；
+// `ViewStage.exe --debug-state` / `--debug-cmd <JSON>` 作为客户端连接当前实例。
+// 默认完全关闭，不监听任何端口；不使用任意 JS eval，只支持前端白名单操作。
+static DEBUG_CONTROL_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DEBUG_CONTROL_PORT: std::sync::atomic::AtomicU16 =
+    std::sync::atomic::AtomicU16::new(19222);
+static DEBUG_RUNTIME_SNAPSHOT: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
+
+fn debug_snapshot_store() -> &'static std::sync::Mutex<String> {
+    DEBUG_RUNTIME_SNAPSHOT.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
+
+fn debug_parse_port(s: &str) -> Option<u16> {
+    s.parse::<u16>().ok().filter(|p| *p >= 1024)
+}
+
+/// 解析启动参数：`--debug-control`（默认 19222）或 `--debug-control=19300`。
+fn debug_control_config_from_args() -> Option<u16> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut enabled = std::env::var("VIEWSTAGE_DEBUG_CONTROL").ok().as_deref() == Some("1");
+    let mut port = 19222u16;
+    let mut i = 1;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--debug-control" {
+            enabled = true;
+        } else if let Some(v) = a.strip_prefix("--debug-control=") {
+            if let Some(p) = debug_parse_port(v) { port = p; enabled = true; }
+        } else if a == "--debug-port" || a == "--port" {
+            if let Some(v) = args.get(i + 1).and_then(|v| debug_parse_port(v)) {
+                port = v; i += 1;
+            }
+        }
+        i += 1;
+    }
+    if enabled { Some(port) } else { None }
+}
+
+fn debug_print_help() {
+    println!("ViewStage 调试控制（仅本机、需显式开启）");
+    println!("  启动被调试实例: ViewStage.exe --debug-control [--debug-port 19222]");
+    println!("  查看运行状态:   ViewStage.exe --debug-state [--port 19222]");
+    println!("  查看服务状态:   ViewStage.exe --debug-ping");
+    println!("  发送控制命令:   ViewStage.exe --debug-cmd \"{{\\\"op\\\":\\\"lock\\\",\\\"value\\\":true}}\"");
+    println!("  可用 op: snapshot / mode / select / camera / lock / zoom / rotate / rotate-delta / flush / export / load-session / undo / redo / clear / seed-strokes");
+    println!("  历史导入:       load-session 的 dir/sessionId 指向历史运行；可选 indexes:[0,2] 只导入所选图片，省略则导入该次全部。导入为追加，保留本次已有图片，并写入本次会话的新版本。");
+}
+
+fn debug_http_request(port: u16, method: &str, path: &str, body: &str) -> Result<(u16, String), String> {
+    use std::time::Duration;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
+        .map_err(|e| format!("无法连接本机调试端口 {}（实例是否以 --debug-control 启动？）: {}", port, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        method, path, port, body.as_bytes().len(), body
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&resp).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| "调试服务返回了无效响应".to_string())?;
+    let status = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    Ok((status, body.to_string()))
+}
+
+/// CLI 客户端模式（在 main.rs 里、Tauri 初始化前调用）。不是调试查询时返回 None。
+pub fn debug_control_cli_main() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut port = 19222u16;
+    let mut mode: Option<(&str, &str, String)> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--debug-state" { mode = Some(("GET", "/state", String::new())); }
+        else if a == "--debug-ping" { mode = Some(("GET", "/ping", String::new())); }
+        else if a == "--debug-cmd" {
+            if let Some(cmd) = args.get(i + 1) {
+                mode = Some(("POST", "/command", cmd.clone())); i += 1;
+            } else { eprintln!("--debug-cmd 需要 JSON 参数"); return Some(2); }
+        } else if a == "--debug-control" || a == "--help-debug" {
+            if a == "--help-debug" { debug_print_help(); return Some(0); }
+        } else if a == "--debug-port" || a == "--port" {
+            if let Some(p) = args.get(i + 1).and_then(|s| debug_parse_port(s)) { port = p; i += 1; }
+        } else if let Some(v) = a.strip_prefix("--debug-port=") {
+            if let Some(p) = debug_parse_port(v) { port = p; }
+        }
+        i += 1;
+    }
+    let (method, path, body) = mode?;
+    match debug_http_request(port, method, path, &body) {
+        Ok((status, text)) => {
+            println!("{}", text);
+            Some(if status == 200 { 0 } else { 2 })
+        }
+        Err(e) => { eprintln!("{}", e); Some(2) }
+    }
+}
+
+fn debug_handle_client(mut stream: std::net::TcpStream, app: tauri::AppHandle) {
+    use std::time::Duration;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut total = 0usize;
+    let mut expected = None;
+    loop {
+        if total >= buf.len() { break; }
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if expected.is_none() {
+                    if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        let len = head.split("\r\n").find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                        expected = Some(pos + 4 + len);
+                    }
+                }
+                if let Some(need) = expected { if total >= need { break; } }
+            }
+            Err(_) => break,
+        }
+    }
+    let raw = String::from_utf8_lossy(&buf[..total]).to_string();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let mut first = head.lines().next().unwrap_or("").split_whitespace();
+    let method = first.next().unwrap_or("");
+    let path = first.next().unwrap_or("/").split('?').next().unwrap_or("/");
+    let (status, response) = if method == "GET" && path == "/ping" {
+        ("200 OK", serde_json::json!({"ok": true, "name": "ViewStage", "version": env!("CARGO_PKG_VERSION")}).to_string())
+    } else if method == "GET" && path == "/state" {
+        let snap = debug_snapshot_store().lock().map(|s| s.clone()).unwrap_or_default();
+        if snap.is_empty() {
+            ("200 OK", serde_json::json!({"ok": false, "error": "主界面尚未上报运行状态"}).to_string())
+        } else { ("200 OK", snap) }
+    } else if method == "POST" && path == "/command" {
+        match serde_json::from_str::<serde_json::Value>(body) {
+            Ok(value) if value.get("op").and_then(|v| v.as_str()).is_some() => {
+                let op = value.get("op").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let _ = app.emit("debug-control-command", value);
+                ("200 OK", serde_json::json!({"ok": true, "accepted": true, "op": op}).to_string())
+            }
+            _ => ("400 Bad Request", r#"{"ok":false,"error":"请求体必须是含 op 字段的 JSON"}"#.to_string()),
+        }
+    } else {
+        ("404 Not Found", r#"{"ok":false,"error":"未知路径；GET /state、GET /ping 或 POST /command"}"#.to_string())
+    };
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{}",
+        status, response.as_bytes().len(), response
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn start_debug_control_server(app: tauri::AppHandle, port: u16) {
+    std::thread::spawn(move || {
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => {
+                log::info!("[调试控制] 已监听 http://127.0.0.1:{}（仅本机，白名单命令）", port);
+                println!("[ViewStage] 调试控制已开启: http://127.0.0.1:{}", port);
+                for stream in listener.incoming().flatten() {
+                    debug_handle_client(stream, app.clone());
+                }
+            }
+            Err(e) => {
+                log::error!("[调试控制] 监听 127.0.0.1:{} 失败: {}", port, e);
+                eprintln!("[ViewStage] 调试控制启动失败: {}", e);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn debug_control_status() -> bool {
+    DEBUG_CONTROL_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn debug_runtime_report(snapshot: serde_json::Value) {
+    if let Ok(mut store) = debug_snapshot_store().lock() {
+        *store = snapshot.to_string();
+    }
 }
 
 /// [classroom-camera-edition] 解析「所有窗口共用」的 WebView2 数据目录。
@@ -119,12 +353,10 @@ fn dir_pick_writable(default: std::path::PathBuf, suffix: &[&str]) -> std::path:
 /// 目录（os error 5）。原来只有「设置」窗口漏传了 data_directory，于是菜单里的
 /// 「设置」点了没反应（后端建窗口失败，错误只打到前端 console）。
 fn webview2_data_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
-    let default_dir = app
-        .path()
-        .app_local_data_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("webview2");
-    dir_pick_writable(default_dir, &["webview2"])
+    let _ = app;
+    let dir = portable_data_root().join("webview2");
+    let _ = dir_is_writable(&dir);
+    dir
 }
 
 impl AppPaths {
@@ -142,7 +374,7 @@ impl AppPaths {
         let cache_dir = dir_pick_writable(default_cache_dir, &["cache"]);
 
         Ok(Self {
-            log_dir: config_dir.join("log"),
+            log_dir: session_ensure_init(),
             themes_dir: config_dir.join("themes"),
             updates_dir: data_dir.join("updates"),
             config_path: config_dir.join("config.json"),
@@ -470,14 +702,42 @@ fn dir_fetch_log(app: tauri::AppHandle) -> Result<String, String> {
     Ok(paths.log_dir.to_string_lossy().to_string())
 }
 
+/// 用户图片根目录：优先系统 KnownFolder，其次 %USERPROFILE%\Pictures（重定向/环境
+/// 异常导致 KnownFolder 创建失败时仍能保存到用户图片目录），最后才退到便携目录。
+fn pictures_base_dir() -> std::path::PathBuf {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(p) = dirs::picture_dir() {
+        candidates.push(p);
+    }
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        candidates.push(std::path::PathBuf::from(up).join("Pictures"));
+    }
+    for cand in &candidates {
+        // 目录「存在」不等于本进程「可写」：受控文件夹访问会拦截写入。
+        // 必须用真实写探针，否则会在导出/拍照时才发现 os error 5。
+        if dir_is_writable(cand) {
+            return cand.clone();
+        }
+        eprintln!("[paths] 用户图片目录不可写，尝试下一个位置: {}", cand.display());
+    }
+    // 兜底目录放在 exe 旁边、ViewStage-data 之外：既便携，也不会被恢复出厂清掉。
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let fallback = exe_dir.join("ViewStage-exports");
+    if dir_is_writable(&fallback) {
+        eprintln!("[paths] 用户图片目录不可用，导出/拍照改存到程序旁: {}", fallback.display());
+        return fallback;
+    }
+    eprintln!("[paths] 用户图片目录与程序旁兜底目录均不可用: {:?}", candidates);
+    fallback
+}
+
 /// Tauri IPC 命令：获取图片保存目录 ~/Pictures/ViewStage
-/// [classroom-camera-edition] 图片目录不可写时退到便携目录（exe 同级 ViewStage-data/images）
 #[tauri::command]
 fn dir_fetch_pictures_viewstage() -> Result<String, String> {
-    let pictures_dir = dirs::picture_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    
-    let cds_dir = dir_pick_writable(pictures_dir.join("ViewStage"), &["images"]);
+    let cds_dir = pictures_base_dir().join("ViewStage");
     
     if !cds_dir.exists() {
         std::fs::create_dir_all(&cds_dir)
@@ -485,6 +745,43 @@ fn dir_fetch_pictures_viewstage() -> Result<String, String> {
     }
     
     Ok(cds_dir.to_string_lossy().to_string())
+}
+
+/// 导出根目录：`用户图片/ViewStage导出`（仍属于用户图片目录，不放进便携数据）。
+#[tauri::command]
+fn dir_fetch_export_root() -> Result<String, String> {
+    let dir = pictures_base_dir().join("ViewStage导出");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {}", e))?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+/// 当前运行会话信息（会话目录、日志、数据根目录、sessions 根目录）。
+#[tauri::command]
+fn session_get_info() -> Result<serde_json::Value, String> {
+    let dir = session_ensure_init();
+    let data_root = portable_data_root();
+    let sessions_root = data_root.join("sessions");
+    let id = SESSION_ID.get().cloned().unwrap_or_default();
+    Ok(serde_json::json!({
+        "id": id,
+        "dir": dir.to_string_lossy(),
+        "dataRoot": data_root.to_string_lossy(),
+        "sessionsRoot": sessions_root.to_string_lossy(),
+        "logPath": dir.join("run.log").to_string_lossy(),
+        "createdAt": chrono::Local::now().to_rfc3339(),
+    }))
+}
+
+/// 恢复出厂：写 marker 后由重启后的 app_init_run 清理整个 ViewStage-data。
+#[tauri::command]
+fn factory_reset_all(app: tauri::AppHandle) -> Result<(), String> {
+    let root = portable_data_root();
+    std::fs::create_dir_all(&root).map_err(|e| format!("准备恢复出厂失败: {}", e))?;
+    std::fs::write(root.join(".factory-reset-pending"), b"reset")
+        .map_err(|e| format!("写入恢复标记失败: {}", e))?;
+    log::warn!("已安排恢复出厂：重启后清空 {}", root.display());
+    let _ = app;
+    Ok(())
 }
 
 /// Tauri IPC 命令：获取用户主题目录，不存在则创建
@@ -4133,31 +4430,30 @@ pub fn app_init_run() {
     use simplelog::{CombinedLogger, WriteLogger, LevelFilter, Config, TermLogger, TerminalMode, ColorChoice};
     use std::fs::File;
     
-    // [classroom-camera-edition] WebView2 用户数据目录兜底：
-    // LOCALAPPDATA 被"受控文件夹访问"等策略拦截时，WebView2 会启动失败（os error 5），
-    // 这里预先探测并改用便携目录。
-    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
-        let default_wv2 = dirs::data_local_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("SECTL.ViewStage");
-        if !dir_is_writable(&default_wv2) {
-            let fallback = dir_pick_writable(default_wv2, &["webview2"]);
-            eprintln!("[webview2] 使用便携数据目录: {}", fallback.display());
-            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", fallback);
-        }
+    // 恢复出厂设置：在任何数据和日志创建之前清空软件数据根目录。
+    handle_pending_factory_reset();
+
+    // 命令行调试控制：仅在显式传入 --debug-control（或环境变量）时启用本机端口。
+    if let Some(debug_port) = debug_control_config_from_args() {
+        DEBUG_CONTROL_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        DEBUG_CONTROL_PORT.store(debug_port, std::sync::atomic::Ordering::Relaxed);
     }
 
-    let default_log_dir = dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("SECTL.ViewStage")
-        .join("log");
-    let log_dir = dir_pick_writable(default_log_dir, &["log"]);
+    // [classroom-camera-edition] WebView2 用户数据目录：
+    // LOCALAPPDATA 被"受控文件夹访问"等策略拦截时，WebView2 会启动失败（os error 5），
+    // 这里预先探测并改用便携目录。
+    let webview_root = portable_data_root().join("webview2");
+    let _ = dir_is_writable(&webview_root);
+    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_root);
+
+    // 本次运行会话：日志写入 sessions/<启动时间>/run.log，从不自动清理。
+    let log_dir = session_ensure_init();
     
     if let Err(e) = std::fs::create_dir_all(&log_dir) {
         eprintln!("无法创建日志目录: {}", e);
     }
     
-    let log_file = log_dir.join(format!("viewstage_{}.log", chrono::Local::now().format("%Y%m%d")));
+    let log_file = log_dir.join("run.log");
     
     if let Ok(file) = File::create(&log_file) {
         let _ = CombinedLogger::init(vec![
@@ -4173,8 +4469,7 @@ pub fn app_init_run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             println!("单实例回调: args={:?}", args);
-            if args.len() > 1 {
-                let file_path = args[1].clone();
+            if let Some(file_path) = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned() {
                 println!("从第二个实例接收文件: {}", file_path);
                 let _ = app.emit("file-opened", file_path);
             }
@@ -4184,6 +4479,9 @@ pub fn app_init_run() {
             }
         }))
         .setup(|app| {
+            if DEBUG_CONTROL_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                start_debug_control_server(app.handle().clone(), DEBUG_CONTROL_PORT.load(std::sync::atomic::Ordering::Relaxed));
+            }
             // [classroom-camera-edition] 手动创建 tauri.conf.json 里的窗口，
             // 显式指定 WebView2 数据目录：Windows「受控文件夹访问」会拦截未签名程序
             // 写入默认的 %LOCALAPPDATA%\\...\\EBWebView，导致 os error 5 启动失败。
@@ -4270,8 +4568,8 @@ pub fn app_init_run() {
                 let args: Vec<String> = std::env::args().collect();
                 println!("启动参数: {:?}", args);
                 
-                if args.len() > 1 {
-                    let file_path = args[1].clone();
+                // 跳过 --debug-control / --debug-port 等程序参数，避免把开关当文件路径打开。
+                if let Some(file_path) = args.iter().skip(1).find(|a| !a.starts_with("--")).cloned() {
                     println!("检测到文件参数: {}", file_path);
                     
                     let app_handle = app.handle().clone();
@@ -4313,6 +4611,11 @@ pub fn app_init_run() {
             dir_fetch_config, 
             dir_fetch_log,
             dir_fetch_pictures_viewstage,
+            dir_fetch_export_root,
+            session_get_info,
+            factory_reset_all,
+            debug_control_status,
+            debug_runtime_report,
             dir_fetch_theme,
             theme_list_user,
             theme_delete,

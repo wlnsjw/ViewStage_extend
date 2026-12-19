@@ -7,8 +7,9 @@
 import { InputSource, PinchZoomSource, PinchZoomSourceV2, ZoomWallDamper, VirtualDeviceType } from '../gesture/index.js';
 import { BlackboardPageManager } from './blackboard-page.js';
 import { DrawingEngine } from './drawing-engine.js';
-import { history_state, history_validate_undo, history_validate_redo, history_reset_executing } from '../history.js';
+import { history_state, history_validate_undo, history_validate_redo, history_reset_executing, history_execute_command, DrawCommand } from '../history.js';
 import { is_palm_by_touch_count, get_palm_center } from '../palm-eraser/palm-eraser.js';
+import { build_lasso_erase_stroke, polygon_area } from '../canvas/region-erase.js';
 
 class BlackboardManager {
     constructor() {
@@ -597,11 +598,16 @@ class BlackboardManager {
 
         this._switch_toolbar(true);
         this._sync_hide_text();
+        document.getElementById('bbBtnRotateLock')?.classList.toggle('active', !!window.state?.rotationScaleLocked);
 
         if (window.main_update_mode) {
             await window.main_update_mode('comment');
         }
         this._update_mode_buttons('comment');
+        // 圈选预览必须在手指按下前就挂入 DOM。Pointer Capture 期间向 SVG
+        // 写入节点/属性会被 WebView2 释放捕获，输入层随即收到 lostpointercapture，
+        // 把一次真实圈选手势提前当成抬笔，最后只提交 2 个采样点而静默失败。
+        this._ensure_region_overlay();
 
         // 等待面板过渡完成后再允许绘制
         await transition_promise;
@@ -616,6 +622,7 @@ class BlackboardManager {
     async close() {
         if (!this.is_open) return;
         this.is_open = false;
+        this._cancel_region_erase();
 
         if (this._animate_timer_id !== null) {
             clearTimeout(this._animate_timer_id);
@@ -762,6 +769,15 @@ class BlackboardManager {
                 return;
             }
 
+            // 圈选擦除：单指画一条任意曲线（与主画面同样的随手圈选）
+            if (this.draw_mode === 'region' && input.activeCount === 1) {
+                if (!this.drawing_engine?._painting_allowed) return;
+                const cx = ev.originEvent?.clientX ?? ev.position.x;
+                const cy = ev.originEvent?.clientY ?? ev.position.y;
+                this._start_region_erase(cx, cy);
+                return;
+            }
+
             // PointerEvent / MouseEvent 路径 → 委托 DrawingEngine
             if (window.PointerEvent || ev.originEvent?.type === 'mousedown') {
                 this.drawing_engine.handle_pointer_down(ev.originEvent);
@@ -783,6 +799,11 @@ class BlackboardManager {
 
         input.on('inputMove', (ev) => {
             if (!this.is_open) return;
+
+            if (this._region_erasing) {
+                this._update_region_erase(ev.originEvent?.clientX ?? ev.position.x, ev.originEvent?.clientY ?? ev.position.y);
+                return;
+            }
 
             if (this.drawing_engine.isPalmErasing) {
                 const center = ev.originEvent?.touches
@@ -827,6 +848,12 @@ class BlackboardManager {
 
         input.on('inputUp', async (ev) => {
             if (!this.is_open) return;
+
+            if (this._region_erasing) {
+                this._update_region_erase(ev.originEvent?.clientX ?? ev.position.x, ev.originEvent?.clientY ?? ev.position.y);
+                await this._commit_region_erase();
+                return;
+            }
 
             if (this.drawing_engine.isPalmErasing) {
                 if (input.activeCount < 4) {
@@ -874,6 +901,7 @@ class BlackboardManager {
 
         pinch.onPinchStarted = (ev) => {
             if (!this.is_open) return;
+            if (this._region_erasing) this._cancel_region_erase();
             this._cancel_momentum();
             // 取消任何 pending 的 transform rAF，避免残留覆盖新位置
             if (this._bb_transform_raf_id !== null) {
@@ -938,15 +966,15 @@ class BlackboardManager {
 
             if (bbUseV2) {
                 // V2: 增量式缩放 + 中点锚点 + 边界阻尼（贴墙吸收噪声，累计越界 2% 才脱离）
-                s.scale = this._bb_zoom_damper.update(ev.scale);
+                s.scale = window.state?.rotationScaleLocked ? s.start_scale : this._bb_zoom_damper.update(ev.scale);
                 s.canvas_x = ev.centerX - s.start_mid_cx * s.scale;
                 s.canvas_y = ev.centerY - s.start_mid_cy * s.scale;
             } else {
                 // V1: 累积式缩放 + finger0 锚点
                 const unclamped_s = s.start_scale * ev.scale;
-                s.scale = Math.max(min_scale, Math.min(max_scale, unclamped_s));
+                s.scale = window.state?.rotationScaleLocked ? s.start_scale : Math.max(min_scale, Math.min(max_scale, unclamped_s));
 
-                if (s.scale !== unclamped_s) {
+                if (!window.state?.rotationScaleLocked && s.scale !== unclamped_s) {
                     const fdx = ev.finger0.x - ev.finger1.x;
                     const fdy = ev.finger0.y - ev.finger1.y;
                     this._pinch_source.resetScaleReference(Math.sqrt(fdx * fdx + fdy * fdy));
@@ -1058,6 +1086,140 @@ class BlackboardManager {
         }
     }
 
+    // ====== 圈选擦除（与主工具栏内容操作一致） ======
+    /** 创建并复用一个常驻的圈选预览层（空层透明且不接收指针事件）。 */
+    _ensure_region_overlay() {
+        if (this._region_svg && this._region_svg.isConnected) return this._region_svg;
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:30;overflow:visible;';
+        const poly = document.createElementNS(ns, 'polygon');
+        poly.setAttribute('fill', 'rgba(74,175,255,0.14)');
+        poly.setAttribute('stroke', 'none');
+        const line = document.createElementNS(ns, 'polyline');
+        line.setAttribute('fill', 'none');
+        line.setAttribute('stroke', 'rgba(74,175,255,0.95)');
+        line.setAttribute('stroke-width', '1.5');
+        line.setAttribute('stroke-linejoin', 'round');
+        line.setAttribute('stroke-linecap', 'round');
+        line.setAttribute('stroke-dasharray', '4 4');
+        line.setAttribute('vector-effect', 'non-scaling-stroke');
+        svg.appendChild(poly); svg.appendChild(line);
+        (window.dom.blackboardPanel || document.body).appendChild(svg);
+        this._region_svg = svg; this._region_polygon = poly; this._region_polyline = line;
+        return svg;
+    }
+
+    _region_render() {
+        if (!this._region_polyline) return;
+        // 不在 pointermove 回调内直接改 SVG：WebView2 会在正在进行捕获的
+        // 指针事件回调结束后释放捕获。推迟到下一帧重绘，手势状态与采样保持连续。
+        if (this._region_render_raf) return;
+        this._region_render_raf = requestAnimationFrame(() => {
+            this._region_render_raf = 0;
+            if (!this._region_polyline) return;
+            const pts = this._region_points.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+            this._region_polyline.setAttribute('points', pts);
+            this._region_polygon?.setAttribute('points', pts);
+        });
+    }
+
+    _start_region_erase(clientX, clientY) {
+        if (!this.is_open) return;
+        // 这里不能 clear/remove SVG 属性或节点：此时仍处于 pointerdown 的
+        // Pointer Capture 生命周期内，任何同步改写都会让捕获被提前释放。
+        if (this._region_render_raf) { cancelAnimationFrame(this._region_render_raf); this._region_render_raf = 0; }
+        this._region_erasing = true;
+        this._region_points = [{ x: clientX, y: clientY }];
+        this._ensure_region_overlay();
+        this._region_render();
+    }
+
+    _update_region_erase(clientX, clientY) {
+        if (!this._region_erasing) return;
+        const last = this._region_points[this._region_points.length - 1];
+        if (last) {
+            const dx = clientX - last.x, dy = clientY - last.y;
+            if (dx * dx + dy * dy < 4) return;
+        }
+        this._region_points.push({ x: clientX, y: clientY });
+        this._region_render();
+    }
+
+    _cancel_region_erase() {
+        this._region_erasing = false;
+        this._region_points = [];
+        if (this._region_render_raf) { cancelAnimationFrame(this._region_render_raf); this._region_render_raf = 0; }
+        // 预览层常驻复用，只清空折线，不再 remove/append。
+        this._region_polygon?.setAttribute('points', '');
+        this._region_polyline?.setAttribute('points', '');
+    }
+
+    async _commit_region_erase() {
+        if (!this._region_erasing) return;
+        const raw = this._region_points.slice();
+        this._cancel_region_erase();
+        if (raw.length < 3) return;
+        const rect = this._get_canvas_rect();
+        if (!rect) return;
+        const sc = this._fetch_safe_scale();
+        const polygon = raw.map(p => ({ x: (p.x - rect.left) / sc, y: (p.y - rect.top) / sc }));
+        if (polygon_area(polygon) < 16) return;
+        const page = this.page_manager.get_current_page();
+        if (!page || !page.stroke_history || page.stroke_history.length === 0) {
+            window.main_show_toast?.(window.i18n?.format_translate('toolbar.regionEraseEmpty') || '圈选范围内没有可擦除的笔迹');
+            return;
+        }
+        const stroke = build_lasso_erase_stroke(polygon, {
+            scale: sc, eraserSize: window.DRAW_CONFIG?.eraserSize || 15
+        });
+        if (!stroke.points || stroke.points.length === 0) return;
+        const bounds = stroke.renderedBounds || stroke.bounds;
+        const cmd = new DrawCommand({
+            stroke,
+            strokeHistoryRef: page.stroke_history,
+            redrawFn: () => this._render_all_strokes(bounds)
+        });
+        await history_execute_command(cmd, false);
+        if (this.tile_renderer) {
+            this.tile_renderer._strokeHistoryRef = page.stroke_history;
+            await this._render_all_strokes(bounds);
+        }
+        this._update_button_status?.();
+    }
+
+    /** 黑板放大/缩小按钮：以视口中心为锚点，不受二指锁定影响。 */
+    _zoom_by(factor) {
+        if (!this.is_open) return;
+        const s = this.bb_state;
+        const min = window.DRAW_CONFIG?.minScale || 0.5;
+        const max = window.DRAW_CONFIG?.maxScaleImage || 4;
+        const next = Math.max(min, Math.min(max, s.scale * factor));
+        if (Math.abs(next - s.scale) < 0.0001) return;
+        const cx = this.screen_w / 2, cy = this.screen_h / 2;
+        const ratio = next / s.scale;
+        s.canvas_x = cx - (cx - s.canvas_x) * ratio;
+        s.canvas_y = cy - (cy - s.canvas_y) * ratio;
+        s.scale = next;
+        this._update_move_bound();
+        this._update_canvas_position();
+        this._sync_bb_transform_smooth(s.canvas_x, s.canvas_y, s.scale, 180);
+    }
+
+    _toggle_rotation_scale_lock() {
+        if (window.state) window.state.rotationScaleLocked = !window.state.rotationScaleLocked;
+        else this._rotation_scale_locked = !this._rotation_scale_locked;
+        const locked = window.state ? window.state.rotationScaleLocked : this._rotation_scale_locked;
+        for (const id of ['btnRotateLock', 'bbBtnRotateLock']) {
+            const el = document.getElementById(id);
+            if (el) {
+                el.classList.toggle('active', locked);
+                el.setAttribute('aria-pressed', locked ? 'true' : 'false');
+            }
+        }
+        window.main_show_toast?.(locked ? '已锁定：二指缩放已禁用（滚轮/按钮缩放仍可用）' : '已解除二指缩放锁定', 2000);
+    }
+
     setup_toolbar_events() {
         const dom = window.dom;
 
@@ -1074,6 +1236,10 @@ class BlackboardManager {
                 if (mode === 'move') {
                     window.main_update_mode?.('move');
                     this._update_mode_buttons('move');
+                    return;
+                }
+                if (mode === 'region') {
+                    window.main_show_toast?.(window.i18n?.format_translate('toolbar.regionEraseHint') || '随手画一个圈（不用闭合），圈内笔迹将被擦除');
                     return;
                 }
                 if (mode === 'eraser' && window.DRAW_CONFIG?.eraserSpeedEnabled) return;
@@ -1099,6 +1265,9 @@ class BlackboardManager {
         if (bb_redo) {
             bb_redo.addEventListener('click', () => this.handle_redo());
         }
+        document.getElementById('bbZoomIn')?.addEventListener('click', () => this._zoom_by(1.2));
+        document.getElementById('bbZoomOut')?.addEventListener('click', () => this._zoom_by(1 / 1.2));
+        document.getElementById('bbBtnRotateLock')?.addEventListener('click', () => this._toggle_rotation_scale_lock());
         
         // 翻页
         const prev_btn = document.getElementById('bbPagePrev');

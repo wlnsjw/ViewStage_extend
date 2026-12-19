@@ -119,7 +119,7 @@
                         </div>
                     </div>
                     <div class="setting-item">
-                        <button class="btn-reset" id="btnReset" data-i18n="settings.resetApp">重置应用</button>
+                        <button class="btn-reset" id="btnReset" data-i18n="settings.resetApp" title="清空设置、运行数据库、日志、缓存、主题；不删除用户图片目录中的照片/导出">恢复出厂设置</button>
                     </div>
                 </div>
                 
@@ -440,6 +440,10 @@
                             <div class="select-selected" id="cameraSelected" data-i18n="common.loading">加载中...</div>
                             <div class="select-options" id="cameraOptions"></div>
                         </div>
+                    </div>
+                    <div class="setting-item">
+                        <span class="setting-label">切换摄像头</span>
+                        <button class="btn-action" id="btnSwitchCameraInSettings" type="button">切换到下一个摄像头</button>
                     </div>
                     <div class="setting-item">
                         <span class="setting-label" data-i18n="settings.cameraResolution">摄像头分辨率</span>

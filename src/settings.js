@@ -560,6 +560,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                 checkAssociation('pdf', 'pdfDefaultStatus');
                 checkAssociation('word', 'wordDefaultStatus');
                 
+                // 画笔颜色/粗细/橡皮/调色板/预设不属于持久化设置：每次启动回默认，
+                // 即使旧版本 config.json 里还留着这些键也一律忽略。
+                ['penColors', 'penWidth', 'eraserSize', 'penSizePresets',
+                 'eraserSizePresets', 'penLastCustomColor'].forEach(k => delete settings[k]);
                 return settings;
             } catch (error) {
                 console.error('加载设置失败:', error);
@@ -574,7 +578,16 @@ document.addEventListener('DOMContentLoaded', async () => {
             try {
                 const { invoke } = window.__TAURI__.core;
                 const { emit } = window.__TAURI__.event;
-                await invoke('settings_save_all', { settings });
+                const SESSION_ONLY = ['penColors', 'penWidth', 'eraserSize', 'penSizePresets',
+                    'eraserSizePresets', 'penLastCustomColor'];
+                const persistent = {};
+                for (const [k, v] of Object.entries(settings)) {
+                    if (!SESSION_ONLY.includes(k)) persistent[k] = v;
+                }
+                // 纯笔类设置不落盘，只通知主窗口本次运行立即生效。
+                if (Object.keys(persistent).length > 0) {
+                    await invoke('settings_save_all', { settings: persistent });
+                }
                 
                 await emit('settings-changed', settings);
                 
@@ -2009,6 +2022,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
 
+    const btnSwitchCameraInSettings = document.getElementById('btnSwitchCameraInSettings');
+    if (btnSwitchCameraInSettings && window.__TAURI__) {
+        btnSwitchCameraInSettings.addEventListener('click', async () => {
+            try {
+                await window.__TAURI__.event.emit('camera-switch-requested');
+                btnSwitchCameraInSettings.textContent = '已请求切换（请查看主画面提示）';
+                setTimeout(() => { btnSwitchCameraInSettings.textContent = '切换到下一个摄像头'; }, 1800);
+            } catch (e) {
+                console.error('请求切换摄像头失败:', e);
+            }
+        });
+    }
+
     if (btnReset && modalOverlay && window.__TAURI__) {
         btnReset.addEventListener('click', () => {
             const modalTitle = modalOverlay.querySelector('.modal-title');
@@ -2039,7 +2065,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const { getCurrentWebview } = window.__TAURI__.webview;
                 const webview = getCurrentWebview();
                 await webview.clearAllBrowsingData();
-                await invoke('settings_delete_all');
+                // 清空设置 + 数据库(sessions) + 日志 + 缓存 + 主题；不动用户 Pictures 中的图片。
+                await invoke('factory_reset_all');
+                await invoke('app_restart_process');
             } catch (error) {
                 console.error('重置失败:', error);
                 settings_show_dialog(window.i18n?.format_translate('settings.saveFailed') || '保存失败', String(error), 'error');

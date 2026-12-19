@@ -29,6 +29,10 @@ import { resetContextState, updateContextState } from './modules/canvas/context-
 import { renderStrokesToContext, getPenEffectMode } from './modules/canvas/stroke-renderer.js';
 import { createHistoryCompactor } from './modules/canvas/history-compactor.js';
 import { build_lasso_erase_stroke, polygon_area } from './modules/canvas/region-erase.js';
+import { createSessionStore, SESSION_PLACEHOLDER } from './modules/session/session-store.js';
+
+const sessionStore = createSessionStore();
+window.__sessionStore = sessionStore;
 
 // === 全局变量 ===
 let last_canvas_transform = { x: null, y: null, scale: null };
@@ -709,7 +713,9 @@ let state = {
     currentVelocity: 0,
     isPalmErasing: false,
     savedDrawMode: null,
-    palmEraserSize: 60
+    palmEraserSize: 60,
+    // 仅本次运行有效：锁定后只禁二指旋转/二指缩放，滚轮和按钮缩放不受影响
+    rotationScaleLocked: false
 };
 
 const MAX_PDF_CACHE = 10;
@@ -832,78 +838,140 @@ function main_create_source_id(type, pageIndex = null) {
     return `unknown-${Date.now()}`;
 }
 
-// 保存当前源数据
+// 运行时只为「当前源」保留完整批注；其他图的完整数据在会话数据库中。
+// 这里只记轻量视角信息，绝不再深拷贝 strokeHistory（原实现超过 50 张会静默丢批注）。
 function main_save_current_source_data() {
     if (!currentSourceId) return;
-    
-    const keys = Object.keys(sourceDataStore);
-    if (keys.length >= MAX_SOURCE_CACHE && !sourceDataStore[currentSourceId]) {
-        let oldestKey = null;
-        let oldestTime = Infinity;
-        
-        for (const key of keys) {
-            if (sourceDataStore[key].timestamp < oldestTime) {
-                oldestTime = sourceDataStore[key].timestamp;
-                oldestKey = key;
-            }
-        }
-        
-        if (oldestKey) {
-            delete sourceDataStore[oldestKey];
-            console.log(`[源管理] 缓存已满,移除最旧的源: ${oldestKey}`);
-        }
-    }
-    
     sourceDataStore[currentSourceId] = {
         scale: state.scale,
         canvasX: state.canvasX,
         canvasY: state.canvasY,
-        strokeHistory: main_main_stroke_clone_deep(state.strokeHistory),
-        baseImageURL: state.baseImageURL,
         timestamp: Date.now()
     };
-    
-    console.log(`[源管理] 保存数据: ${currentSourceId}, 缩放: ${state.scale.toFixed(2)}, 笔画: ${state.strokeHistory.length}`);
+    console.log(`[源管理] 保存视角: ${currentSourceId}, 缩放: ${state.scale.toFixed(2)}, 当前笔画: ${state.strokeHistory.length}`);
 }
 
-// 加载指定源数据
+// 加载指定源：批注来自图条目（切图前已持久化并暂存到 entry），而不是全局旧缓存。
 function main_load_source_data(sourceId) {
-    if (!sourceId) {
-        console.warn('[源管理] main_load_source_data: sourceId为空,跳过加载');
-        return;
-    }
-    
+    if (!sourceId) return;
     const data = sourceDataStore[sourceId];
-    if (data) {
-        state.scale = data.scale || 1;
-        state.canvasX = data.canvasX || -(DRAW_CONFIG.canvasW - DRAW_CONFIG.screenW) / 2;
-        state.canvasY = data.canvasY || -(DRAW_CONFIG.canvasH - DRAW_CONFIG.screenH) / 2;
-        state.strokeHistory = main_main_stroke_clone_deep(data.strokeHistory || []);
-        state.baseImageURL = data.baseImageURL || null;
-        state.baseImageObj = null;
-        history_delete_all();
-        
-        data.timestamp = Date.now();
-        
-        console.log(`[源管理] 加载数据: ${sourceId}, 缩放: ${state.scale.toFixed(2)}, 笔画: ${state.strokeHistory.length}`);
+    const entry = state.imageList.find(e => e && e.sourceId === sourceId);
+    state.baseImageURL = null;
+    state.baseImageObj = null;
+    state.baseImageLoadId = (state.baseImageLoadId || 0) + 1;
+    history_delete_all();
+    if (entry) {
+        const vs = entry._restoreView || {};
+        state.scale = Number(vs.scale) > 0 ? Number(vs.scale) : main_default_scale();
+        state.canvasX = Number.isFinite(vs.canvasX) ? vs.canvasX : -(DRAW_CONFIG.canvasW - DRAW_CONFIG.screenW) / 2;
+        state.canvasY = Number.isFinite(vs.canvasY) ? vs.canvasY : -(DRAW_CONFIG.canvasH - DRAW_CONFIG.screenH) / 2;
+        // 每个 Image 条目直接持有自己的恢复数据；还原一次后仍保留引用，切回不丢。
+        state.strokeHistory = main_main_stroke_clone_deep(entry._restoreStrokes || []);
+        state.baseImageURL = null;
+    } else if (data) {
+        state.scale = data.scale || main_default_scale();
+        state.canvasX = data.canvasX ?? -(DRAW_CONFIG.canvasW - DRAW_CONFIG.screenW) / 2;
+        state.canvasY = data.canvasY ?? -(DRAW_CONFIG.canvasH - DRAW_CONFIG.screenH) / 2;
+        // cam / doc 由各自模块管理；这里不保留其它图片的完整批注
+        if (sourceId === 'cam') state.strokeHistory = [];
+        else state.strokeHistory = [];
     } else {
-        // 新源，使用默认值
         state.scale = main_default_scale();
         state.canvasX = -(DRAW_CONFIG.canvasW - DRAW_CONFIG.screenW) / 2;
         state.canvasY = -(DRAW_CONFIG.canvasH - DRAW_CONFIG.screenH) / 2;
         state.strokeHistory = [];
-        state.baseImageURL = null;
-        state.baseImageObj = null;
-        history_delete_all();
-        
-        console.log(`[源管理] 新源初始化: ${sourceId}`);
     }
-    
     currentSourceId = sourceId;
+}
+
+/** 把当前图片写成会话数据库的新版本，并在写完后真正从内存释放原图。 */
+async function main_session_flush_current(options = {}) {
+    if (!sessionStore.ready || (state.isCameraOpen && !options.force)) return null;
+    const entry = options.entry || (state.currentImageIndex >= 0 ? state.imageList[state.currentImageIndex] : null);
+    if (!entry || !state.currentImage) return null;
+    const img = state.currentImage;
+    const rot = main_normalize_rotation(entry.rotation || 0);
+    const fit = main_calc_image_fit(img.naturalWidth || img.width, img.naturalHeight || img.height, rot);
+    const geometry = {
+        canvasW: DRAW_CONFIG.canvasW, canvasH: DRAW_CONFIG.canvasH,
+        drawX: fit.drawX, drawY: fit.drawY, drawW: fit.drawW, drawH: fit.drawH
+    };
+    const viewState = { scale: state.scale, canvasX: state.canvasX, canvasY: state.canvasY };
+    entry._canvasW = geometry.canvasW; entry._canvasH = geometry.canvasH;
+    entry._drawX = geometry.drawX; entry._drawY = geometry.drawY;
+    entry._drawW = geometry.drawW; entry._drawH = geometry.drawH;
+    try {
+        const meta = await sessionStore.saveEntry(entry, {
+            strokes: state.strokeHistory,
+            viewState, geometry, entries: state.imageList
+        });
+        // 写数据库成功后缩略图换成小型 PNG/JPEG dataURL，侧栏不再依赖整张原图的 blob。
+        if (meta && entry.full) {
+            try { entry.thumbnail = await sessionStore.makeThumbnail(entry.full); } catch (_) {}
+        }
+        // 存完后记录恢复数据，之后这个 entry 即使 full 已释放也可以从数据库读取原图 + 完整批注。
+        entry._restoreStrokes = state.strokeHistory;
+        entry._restoreView = viewState;
+        entry._released = false;
+        if (options.release !== false) {
+            sessionStore.releaseEntry(entry);
+            if (options.clearImage) state.currentImage = null;
+        }
+        try {
+            const persisted = await window.getSettings?.();
+            await sessionStore.writeSettingsSnapshot((persisted && persisted.settings) || {}, {
+                penColor: DRAW_CONFIG.penColor,
+                penColors: DRAW_CONFIG.penColors,
+                penWidth: DRAW_CONFIG.penWidth,
+                eraserSize: DRAW_CONFIG.eraserSize,
+                penSizePresets: DRAW_CONFIG.penSizePresets,
+                eraserSizePresets: DRAW_CONFIG.eraserSizePresets,
+                rotationScaleLocked: !!state.rotationScaleLocked,
+                note: '画笔颜色/粗细/橡皮/预设仅本次运行有效，不写入 config.json'
+            });
+        } catch (_) {}
+        return meta;
+    } catch (e) {
+        console.error('[session] 保存当前图片失败:', e);
+        main_show_toast('保存本次运行数据失败，请查看日志', 3200);
+        return null;
+    }
+}
+
+/** 新导入 / 新拍摄的图片（非当前展示）直接写入本次会话数据库并释放原图。 */
+async function main_session_persist_entry(entry, options = {}) {
+    if (!sessionStore.ready || !entry || !entry.full) return null;
+    try {
+        const strokes = options.strokes || entry._restoreStrokes || [];
+        const img = await new Promise((resolve, reject) => {
+            const i = new Image(); i.onload = () => resolve(i); i.onerror = reject; i.src = entry.full;
+        });
+        const rot = main_normalize_rotation(entry.rotation || 0);
+        const fit = main_calc_image_fit(img.naturalWidth || img.width, img.naturalHeight || img.height, rot);
+        const geometry = { canvasW: DRAW_CONFIG.canvasW, canvasH: DRAW_CONFIG.canvasH, drawX: fit.drawX, drawY: fit.drawY, drawW: fit.drawW, drawH: fit.drawH };
+        const meta = await sessionStore.saveEntry(entry, { strokes, viewState: entry._restoreView || { scale: main_default_scale(), canvasX: -(DRAW_CONFIG.canvasW - DRAW_CONFIG.screenW) / 2, canvasY: -(DRAW_CONFIG.canvasH - DRAW_CONFIG.screenH) / 2 }, geometry, entries: state.imageList });
+        if (meta) {
+            try { entry.thumbnail = await sessionStore.makeThumbnail(entry.full); } catch (_) {}
+            entry._restoreStrokes = strokes;
+            entry._restoreView ||= { scale: main_default_scale(), canvasX: -(DRAW_CONFIG.canvasW - DRAW_CONFIG.screenW) / 2, canvasY: -(DRAW_CONFIG.canvasH - DRAW_CONFIG.screenH) / 2 };
+            if (options.release !== false) sessionStore.releaseEntry(entry);
+        }
+        return meta;
+    } catch (e) {
+        console.error('[session] 写入新图片失败:', e);
+        return null;
+    }
 }
 
 // 切换到新源：保存当前源 → 加载目标源 → 重绘 → 刷新UI
 async function main_update_source(newSourceId) {
+    const previousSourceId = currentSourceId;
+    if (previousSourceId && previousSourceId !== newSourceId) {
+        const prevEntry = state.imageList.find(e => e && e.sourceId === previousSourceId);
+        if (prevEntry && state.currentImage) {
+            await main_session_flush_current({ release: true, entry: prevEntry, force: true });
+        }
+    }
     main_save_current_source_data();
     main_load_source_data(newSourceId);
     main_delete_draw_canvas();
@@ -1636,8 +1704,6 @@ function main_handle_resize() {
 // 调整画布大小
 async function main_update_canvas_size(newScreenW, newScreenH) {
     const oldScale = state.scale;
-    const oldCanvasX = state.canvasX;
-    const oldCanvasY = state.canvasY;
     
     if (window.tileRenderer) {
         window.tileRenderer.destroy_all();
@@ -1676,8 +1742,10 @@ async function main_update_canvas_size(newScreenW, newScreenH) {
     }
     
     state.scale = oldScale;
-    state.canvasX = oldCanvasX;
-    state.canvasY = oldCanvasY;
+    // 窗口/resize 后画布尺寸已变：不能把旧的 canvasX/Y 原样套到新画布上。
+    // 保持缩放比例，但把视口重新居中到新画布中心（原先会偏出一截导致旋转后的角被裁）。
+    state.canvasX = newScreenW / 2 - (DRAW_CONFIG.canvasW / 2) * state.scale;
+    state.canvasY = newScreenH / 2 - (DRAW_CONFIG.canvasH / 2) * state.scale;
     
     main_update_move_bound();
     main_update_canvas_position();
@@ -2053,7 +2121,10 @@ function main_setup_gesture_system() {
         state.isScaling = true;
         state.startScale = state.scale;
         state._gestureRotating = false;
-        state._gestureStartRotation = state.cameraRotation || 0;
+        // 摄像头与图片两种上下文都支持二指旋转（图片旋转写入该图自己的元数据）。
+        state._gestureStartRotation = state.isCameraOpen
+            ? (state.cameraRotation || 0)
+            : main_fetch_current_image_rotation();
 
         // 缩放边界阻尼器：消除贴墙时的触控噪声"呼吸"抖动
         state._zoomDamper ??= new ZoomWallDamper();
@@ -2087,16 +2158,20 @@ function main_setup_gesture_system() {
 
         if (useV2) {
             // V2: 增量式缩放 + 中点锚点 + 边界阻尼（贴墙吸收噪声，累计越界 2% 才脱离）
-            state.scale = state._zoomDamper.update(ev.scale);
+            state.scale = state.rotationScaleLocked
+                ? state.startScale
+                : state._zoomDamper.update(ev.scale);
             // 中点锚点：保持画布上初始中点位置跟随当前中点
             state.canvasX = ev.centerX - state.startMidCX * state.scale;
             state.canvasY = ev.centerY - state.startMidCY * state.scale;
         } else {
             // V1: 累积式缩放 + finger0 锚点
             const unclampedScale = state.startScale * ev.scale;
-            state.scale = Math.max(DRAW_CONFIG.minScale, Math.min(maxScale, unclampedScale));
+            state.scale = state.rotationScaleLocked
+                ? state.startScale
+                : Math.max(DRAW_CONFIG.minScale, Math.min(maxScale, unclampedScale));
 
-            if (state.scale !== unclampedScale) {
+            if (!state.rotationScaleLocked && state.scale !== unclampedScale) {
                 // 缩放到达边界时同步重置 PinchZoomSource 内部参考距离，
                 // 使后续 ev.scale 相对于当前手指距离而非 pinch 起始距离，
                 // 消除边界处缩放死区（缩放回退时立即响应）
@@ -2115,8 +2190,8 @@ function main_setup_gesture_system() {
         main_update_move_bound();
         main_update_canvas_position();
 
-        // 两指旋转：仅摄像头预览下生效（把画面转正，拍照时一并烘焙进图片）
-        if (useV2 && state.isCameraOpen && typeof ev.angleFromStart === 'number') {
+        // 两指旋转：摄像头预览 + 已保存/导入图片都生效；锁定时完全禁用。
+        if (useV2 && !state.rotationScaleLocked && typeof ev.angleFromStart === 'number') {
             const degFromStart = ev.angleFromStart * 180 / Math.PI;
             if (!state._gestureRotating && Math.abs(degFromStart) > 8) {
                 state._gestureRotating = true;
@@ -2124,7 +2199,11 @@ function main_setup_gesture_system() {
             if (state._gestureRotating) {
                 const deltaDeg = (ev.angleDelta || 0) * 180 / Math.PI;
                 if (deltaDeg !== 0) {
-                    main_set_camera_rotation((state.cameraRotation || 0) + deltaDeg);
+                    if (state.isCameraOpen) {
+                        main_set_camera_rotation((state.cameraRotation || 0) + deltaDeg);
+                    } else if (main_fetch_current_image_entry()) {
+                        main_set_current_image_rotation(main_fetch_current_image_rotation() + deltaDeg);
+                    }
                 }
             }
         }
@@ -2145,7 +2224,8 @@ function main_setup_gesture_system() {
         state.isScaling = false;
         if (state._gestureRotating) {
             state._gestureRotating = false;
-            main_save_rotation_setting(state.cameraRotation || 0);
+            // 只有摄像头预览角度才保存为默认值；图片角度只属于那张图。
+            if (state.isCameraOpen) main_save_rotation_setting(state.cameraRotation || 0);
         }
         dom.canvasWrapper.style.willChange = '';
         dom.canvasWrapper.classList.remove('dragging');
@@ -2212,6 +2292,38 @@ function main_setup_settings_events() {
         // 摄像头角度才需要写进配置；图片角度跟着这张图走，不落盘
         if (state.isCameraOpen) main_save_rotation_setting(deg);
     });
+    // 微调角度：按下/拖动时按指针在滑块区域的水平位置直接映射到 0~359°，
+    // 不再依赖原生 range 的 thumb 小步进，点哪里就立即转到对应刻度。
+    if (rotSlider) {
+        let rotPointerDown = false;
+        const applyRotationFromPointer = (ev) => {
+            const rect = rotSlider.getBoundingClientRect();
+            if (!rect.width) return;
+            const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+            const deg = Math.round(ratio * 359);
+            rotSlider.value = String(deg);
+            if (state.isCameraOpen) main_set_camera_rotation(deg, false);
+            else main_set_current_image_rotation(deg);
+        };
+        rotSlider.addEventListener('pointerdown', (ev) => {
+            rotPointerDown = true;
+            try { rotSlider.setPointerCapture(ev.pointerId); } catch (_) {}
+            applyRotationFromPointer(ev);
+            ev.preventDefault();
+        });
+        rotSlider.addEventListener('pointermove', (ev) => {
+            if (rotPointerDown) applyRotationFromPointer(ev);
+        });
+        const endRotPointer = (ev) => {
+            if (!rotPointerDown) return;
+            rotPointerDown = false;
+            applyRotationFromPointer(ev);
+            const deg = parseFloat(rotSlider.value);
+            if (state.isCameraOpen && !Number.isNaN(deg)) main_save_rotation_setting(deg);
+        };
+        rotSlider.addEventListener('pointerup', endRotPointer);
+        rotSlider.addEventListener('pointercancel', () => { rotPointerDown = false; });
+    }
     main_sync_rotation_ui();
 
     // 亮度 / 对比度 / 黑白 控件
@@ -2344,10 +2456,6 @@ function main_setup_mode_events() {
 // 切换模式
 async function main_update_mode(mode) {
     const bb = window.blackboardManager;
-    if (mode === 'region' && bb?.is_open) {
-        main_show_toast(window.i18n?.format_translate('toolbar.regionEraseBlackboard') || '圈选擦除仅在主画面可用');
-        return;
-    }
     if (bb?.is_open) {
         // 通过 DrawingEngine 提交未完成笔画
         if (bb.drawing_engine?.is_drawing) {
@@ -2359,7 +2467,8 @@ async function main_update_mode(mode) {
         bb.draw_mode = mode;
         bb.drawing_engine?.set_draw_mode(mode);
 
-        [dom.btnMove, dom.btnComment, dom.btnEraser].forEach(btn => {
+        if (mode !== 'region') bb._cancel_region_erase?.();
+        [dom.btnMove, dom.btnComment, dom.btnEraser, dom.btnRegionErase].forEach(btn => {
             btn.classList.remove('primary-btn');
         });
 
@@ -2382,6 +2491,12 @@ async function main_update_mode(mode) {
                 bb.drawing_engine?.set_draw_mode(mode);
                 main_update_eraser_style();
                 main_enter_annotate_camera_fps();
+                break;
+            case 'region':
+                if (dom.btnRegionErase) dom.btnRegionErase.classList.add('primary-btn');
+                if (bb.bb_wrapper) bb.bb_wrapper.style.cursor = 'crosshair';
+                bb.drawing_engine?._hide_eraser_hint();
+                main_show_toast(window.i18n?.format_translate('toolbar.regionEraseHint') || '随手画一个圈（不用闭合），圈内笔迹将被擦除');
                 break;
         }
 
@@ -2470,6 +2585,13 @@ function main_setup_tool_events() {
     };
     dom.btnUndo.addEventListener('click', dispatch_undo);
     if (dom.btnRedo) dom.btnRedo.addEventListener('click', dispatch_redo);
+    document.getElementById('btnZoomIn')?.addEventListener('click', main_zoom_in);
+    document.getElementById('btnZoomOut')?.addEventListener('click', main_zoom_out);
+    document.getElementById('btnRotateLock')?.addEventListener('click', () => main_toggle_rotation_scale_lock());
+    // 设置窗口中的「切换摄像头」按钮通过事件请求主窗口执行。
+    try {
+        window.__TAURI__?.event.listen('camera-switch-requested', () => main_handle_switch_camera());
+    } catch (_) {}
 
     // 键盘快捷键：Ctrl+Z 撤销，Ctrl+Y / Ctrl+Shift+Z 恢复
     window.addEventListener('keydown', (e) => {
@@ -2550,6 +2672,14 @@ function main_show_menu() {
             ${ThemeManager.theme_fetch_icon('settings', { alt: window.i18n?.format_translate('toolbar.settings') || '设置' })}
             ${window.i18n?.format_translate('toolbar.settings') || '设置'}
         </button>
+        <button class="menu-item" id="menuLoadDatabase">
+            ${ThemeManager.theme_fetch_icon('folder', { alt: '加载数据库' })}
+            加载数据库
+        </button>
+        <button class="menu-item" id="menuExportRun">
+            ${ThemeManager.theme_fetch_icon('file-earmark-image-fill', { alt: '导出本次运行' })}
+            导出本次运行
+        </button>
         <button class="menu-item" id="menuClose">
             ${ThemeManager.theme_fetch_icon('close', { alt: window.i18n?.format_translate('common.close') || '关闭' })}
             ${window.i18n?.format_translate('common.close') || '关闭'}
@@ -2566,6 +2696,13 @@ function main_show_menu() {
     document.getElementById('menuClose').addEventListener('click', () => {
         main_hide_menu();
         main_submit_close_window();
+    });
+    document.getElementById('menuLoadDatabase').addEventListener('click', () => {
+        main_show_load_database_dialog();
+    });
+    document.getElementById('menuExportRun').addEventListener('click', () => {
+        main_hide_menu();
+        main_handle_export_image();
     });
     
     setTimeout(() => {
@@ -2701,6 +2838,13 @@ async function main_init_camera_if_needed() {
 // 关闭窗口
 async function main_submit_close_window() {
     if (window.__TAURI__?.window?.getCurrentWindow) {
+        // 正常关闭：把当前展示图写成数据库新版本并释放后再关窗口。
+        try {
+            if (state.currentImage && state.currentImageIndex >= 0 && !state.isCameraOpen) {
+                await main_session_flush_current({ release: true });
+                await sessionStore.writeManifest(state.imageList);
+            }
+        } catch (e) { console.error('[session] 关闭前保存失败:', e); }
         await window.documentReaderManager?.delete_annotation_cache_files?.();
         const appWindow = window.__TAURI__.window.getCurrentWindow();
         await appWindow.close();
@@ -2928,12 +3072,7 @@ function main_remember_custom_color(color) {
 }
 
 function main_persist_custom_color(color) {
-    try {
-        if (!window.__TAURI__?.core?.invoke) return;
-        window.__TAURI__.core.invoke('settings_save_all', {
-            settings: { penLastCustomColor: color }
-        }).catch(() => {});
-    } catch (_) { /* ignore */ }
+    // 画笔颜色/最近自定义颜色只属于本次运行，不写入配置文件。
 }
 
 /**
@@ -3307,6 +3446,59 @@ function main_handle_wheel(e) {
     }
 }
 
+/** 工具栏旋转/缩放锁定：只禁用二指旋转与二指放大缩小；滚轮/按钮缩放不受影响。 */
+function main_toggle_rotation_scale_lock(force) {
+    state.rotationScaleLocked = typeof force === 'boolean' ? force : !state.rotationScaleLocked;
+    const btn = document.getElementById('btnRotateLock');
+    if (btn) {
+        btn.classList.toggle('active', state.rotationScaleLocked);
+        btn.setAttribute('aria-pressed', state.rotationScaleLocked ? 'true' : 'false');
+        btn.title = state.rotationScaleLocked ? '已锁定二指旋转/缩放（点击解锁）' : '锁定二指旋转/缩放';
+    }
+    const bbBtn = document.getElementById('bbBtnRotateLock');
+    if (bbBtn) {
+        bbBtn.classList.toggle('active', state.rotationScaleLocked);
+        bbBtn.setAttribute('aria-pressed', state.rotationScaleLocked ? 'true' : 'false');
+    }
+    // 若正在两指缩放，立即固定在当前比例；不打断平移。
+    if (state.rotationScaleLocked && state.isScaling) {
+        state.startScale = state.scale;
+        state._zoomDamper?.reset?.(state.scale, DRAW_CONFIG.minScale, DRAW_CONFIG.maxScaleImage);
+        state._gestureRotating = false;
+    }
+    main_show_toast(state.rotationScaleLocked
+        ? '已锁定：二指旋转和放大缩小已禁用（滚轮/按钮缩放仍可用）'
+        : '已解除二指旋转/缩放锁定', 2000);
+    return state.rotationScaleLocked;
+}
+
+/** 工具栏放大/缩小按钮：以视口中心为锚点；不受二指锁定影响。 */
+function main_zoom_by(factor) {
+    const min = DRAW_CONFIG.minScale;
+    const max = DRAW_CONFIG.maxScaleImage || 4;
+    const oldScale = state.scale;
+    const newScale = Math.max(min, Math.min(max, oldScale * factor));
+    if (Math.abs(newScale - oldScale) < 0.0001) return;
+    main_cancel_smooth_transform();
+    main_cancel_pending_transform();
+    const cx = DRAW_CONFIG.screenW / 2;
+    const cy = DRAW_CONFIG.screenH / 2;
+    const ratio = newScale / oldScale;
+    const targetX = cx - (cx - state.canvasX) * ratio;
+    const targetY = cy - (cy - state.canvasY) * ratio;
+    state.scale = newScale;
+    state.canvasX = targetX;
+    state.canvasY = targetY;
+    last_canvas_transform.x = null;
+    main_update_move_bound();
+    main_update_canvas_position();
+    main_update_canvas_transform_smooth(state.canvasX, state.canvasY, state.scale, 180);
+    main_update_eraser_hint_size();
+}
+
+function main_zoom_in() { main_zoom_by(1.2); }
+function main_zoom_out() { main_zoom_by(1 / 1.2); }
+
 function main_update_canvas_transform() {
     if (last_canvas_transform.x === state.canvasX && 
         last_canvas_transform.y === state.canvasY && 
@@ -3478,9 +3670,8 @@ async function main_submit_stroke() {
             }
         }
 
-        if (history_validate_compact()) {
-            main_init_compact();
-        }
+        // 不再把旧笔画烘焙进快照后从 strokeHistory 删除：那会丢失 >50 笔的完整
+        // 数据并引入异步快照串图。撤销栈只做步数裁剪，完整笔画由会话数据库保存。
     }
     state.currentStroke = null;
 
@@ -3548,7 +3739,7 @@ async function main_render_strokes_to_context(ctx, strokes) {
 }
 window.main_render_strokes_to_context = main_render_strokes_to_context;
 
-function main_init_compact() { historyCompactor.initCompaction(); }
+function main_init_compact() { /* 已停用快照压缩：完整笔画保留在 strokeHistory 并写入数据库 */ }
 
 async function main_handle_undo() {
     historyCompactor.cancelCompaction();
@@ -3807,7 +3998,8 @@ function main_lasso_erase_begin(clientX, clientY) {
     _lasso_raw_points.push({ x: clientX, y: clientY });
     main_lasso_verify_calibration(clientX, clientY);
 
-    _lasso_path_el.line.style.strokeWidth = `${main_lasso_get_pen_width_px()}px`;
+        // 圈选擦除预览边界：固定细线（不再跟橡皮直径一样粗），实际擦除范围由算法边界决定。
+        _lasso_path_el.line.style.strokeWidth = '1.5px';
     main_lasso_render();
 }
 
@@ -3888,7 +4080,7 @@ async function main_lasso_erase_commit() {
     });
     await history_execute_command(cmd, false);
     if (window.tileRenderer) await main_render_all_strokes(bounds);
-    if (history_validate_compact()) main_init_compact();
+        // 同上：不再调用快照压缩
     main_update_history_button_status();
 }
 
@@ -3968,21 +4160,273 @@ function main_save_merged_canvas() {
     main_export_merged_image();
 }
 
-/** 导出按钮：把当前图片/文档画面连同批注一起导出为 PNG（默认存到 ~/Pictures/ViewStage/日期/） */
+/**
+ * 导出按钮（已移入工具栏齿轮弹窗）：把本次运行的全部照片/批注导出成一个
+ * 带时间的文件夹，内部每张图一个子文件夹：原图 + 批注 JSON + 合成图。
+ */
 async function main_handle_export_image() {
-    if (state.isCameraOpen) {
-        main_show_toast(window.i18n?.format_translate('toolbar.exportNeedImage') || '请先在左侧缩略图里选一张图片，再导出带批注的画面');
-        return;
+    if (!sessionStore.ready) {
+        main_show_toast('会话数据库尚未就绪，请稍后再试', 2500);
+        return null;
     }
     if (window.documentReaderManager?.is_open) {
         main_show_toast(window.i18n?.format_translate('toolbar.exportDocUnsupported') || '文档阅读模式下请使用右上角的保存按钮');
-        return;
+        return null;
     }
-    if (!state.currentImage && !dom.imageElement?.src) {
-        main_show_toast(window.i18n?.format_translate('toolbar.exportEmpty') || '当前没有可导出的画面');
-        return;
+    try {
+        // 先把当前图写成最新版本；其余图在切走时已落盘。
+        if (state.currentImage && state.currentImageIndex >= 0 && !state.isCameraOpen) {
+            // 导出后仍要继续在当前图上批注/切换，所以保留当前图的 blob，不能按切图方式释放。
+            await main_session_flush_current({ release: false });
+        }
+        for (const e of state.imageList) {
+            if (!e.dbId && e.full) await main_session_persist_entry(e, { strokes: e._restoreStrokes || [], release: e !== state.imageList[state.currentImageIndex] });
+        }
+        if (!state.imageList.length) {
+            main_show_toast(window.i18n?.format_translate('toolbar.exportEmpty') || '当前没有可导出的画面');
+            return null;
+        }
+        const root = await window.__TAURI__.core.invoke('dir_fetch_export_root');
+        const result = await sessionStore.exportSession(state.imageList, root);
+        main_show_toast(`已导出 ${result.exported} 张图片到 ${result.dir}`, 5000);
+        console.log('[session] 导出完成:', result);
+        return result;
+    } catch (err) {
+        console.error('导出本次运行失败:', err);
+        main_show_toast(`导出失败：${err}`, 4200);
+        return null;
     }
-    await main_export_merged_image();
+}
+
+/** 弹出历史会话选择框：先选一次运行，再勾选其中的一张或几张图片导入本次运行。 */
+async function main_show_load_database_dialog() {
+    main_hide_menu();
+    if (!sessionStore.ready) await sessionStore.init();
+    const sessions = await sessionStore.listSessions();
+    document.getElementById('vsSessionLoadOverlay')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'vsSessionLoadOverlay';
+    overlay.className = 'error-dialog-overlay';
+    overlay.style.zIndex = '100000';
+    const dialog = document.createElement('div');
+    dialog.className = 'error-dialog';
+    dialog.style.cssText = 'width:min(720px,92vw);max-height:80vh;overflow:auto;text-align:left;';
+    const title = document.createElement('div');
+    title.className = 'error-title';
+    title.textContent = '加载数据库（历史运行）';
+    const tip = document.createElement('div');
+    tip.style.cssText = 'margin:8px 0 14px;opacity:.78;font-size:13px;line-height:1.6;';
+    const footer = document.createElement('div');
+    footer.style.cssText = 'display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:12px;flex-wrap:wrap;';
+    const close_button = (text, onClick) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'error-btn error-btn-close';
+        b.style.marginTop = '0'; b.textContent = text; b.addEventListener('click', onClick);
+        return b;
+    };
+
+    const render_sessions = () => {
+        dialog.replaceChildren(title);
+        overlay.dataset.step = 'session';
+        delete overlay.dataset.sessionId;
+        tip.textContent = '选择一次历史运行，再挑选其中的一张或几张图片。当前已有的图片会保留；导入后的编辑和保存只写入本次运行，历史数据库不会被改动。';
+        dialog.appendChild(tip);
+        if (!sessions.length) {
+            const empty = document.createElement('div');
+            empty.style.cssText = 'padding:22px;text-align:center;opacity:.7;';
+            empty.textContent = '没有可加载的历史会话。';
+            dialog.appendChild(empty);
+        }
+        for (const s of sessions) {
+            const row = document.createElement('button');
+            row.type = 'button';
+            row.className = 'menu-item vs-session-row';
+            row.dataset.sessionId = s.id;
+            row.style.cssText = 'display:block;width:100%;text-align:left;margin:6px 0;padding:10px 12px;cursor:pointer;';
+            const mainLine = document.createElement('div');
+            mainLine.style.cssText = 'font-weight:600;';
+            mainLine.textContent = s.id.replace('_', '  ');
+            const subLine = document.createElement('div');
+            subLine.style.cssText = 'font-size:12px;opacity:.7;margin-top:4px;';
+            subLine.textContent = `${s.imageCount} 张图片  ·  ${s.dir}`;
+            row.appendChild(mainLine); row.appendChild(subLine);
+            row.addEventListener('click', () => render_images(s));
+            dialog.appendChild(row);
+        }
+        footer.replaceChildren(close_button('取消', () => overlay.remove()));
+        dialog.appendChild(footer);
+    };
+
+    const render_images = (s) => {
+        const items = s.manifest?.images || [];
+        dialog.replaceChildren(title);
+        overlay.dataset.step = 'images';
+        overlay.dataset.sessionId = s.id;
+        const heading = document.createElement('div');
+        heading.style.cssText = 'font-weight:600;margin:4px 0 8px;';
+        heading.textContent = `${s.id.replace('_', '  ')} · 已保存 ${items.length} 张图片`;
+        tip.textContent = '勾选要加入本次运行的图片（可多选）。只读取所选图片；当前已有的图片和画面保持不变，之后保存到本次运行的新版本目录。';
+        dialog.appendChild(heading); dialog.appendChild(tip);
+        const list = document.createElement('div');
+        list.id = 'vsSessionImageChoices';
+        list.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin:10px 0;';
+        if (!items.length) {
+            const empty = document.createElement('div');
+            empty.style.cssText = 'padding:18px;text-align:center;opacity:.7;';
+            empty.textContent = '这次运行没有保存图片。';
+            list.appendChild(empty);
+        }
+        items.forEach((item, index) => {
+            const label = document.createElement('label');
+            label.className = 'vs-session-image-choice';
+            label.style.cssText = 'display:flex;align-items:flex-start;gap:9px;padding:8px 10px;border:1px solid rgba(128,128,128,.28);border-radius:8px;cursor:pointer;';
+            const box = document.createElement('input');
+            box.type = 'checkbox'; box.value = String(index); box.dataset.index = String(index);
+            box.style.cssText = 'margin-top:2px;flex:0 0 auto;';
+            const text = document.createElement('span'); text.style.cssText = 'line-height:1.5;';
+            const rot = Number(item.rotation) || 0;
+            text.textContent = `${index + 1}. ${item.name || `图片${index + 1}`}${rot ? `  ·  旋转 ${rot}°` : ''}`;
+            label.appendChild(box); label.appendChild(text);
+            list.appendChild(label);
+        });
+        dialog.appendChild(list);
+        const selectionCount = document.createElement('div');
+        selectionCount.id = 'vsSessionSelectionCount';
+        selectionCount.style.cssText = 'font-size:13px;opacity:.78;margin:4px 0 8px;';
+        dialog.appendChild(selectionCount);
+        const confirm = close_button('加载所选', async () => {
+            const indexes = [...list.querySelectorAll('input[type=checkbox]:checked')].map(x => Number(x.value));
+            if (!indexes.length) return;
+            overlay.remove();
+            await main_load_session_from_disk(s.dir, indexes);
+        });
+        confirm.id = 'vsSessionLoadConfirm';
+        confirm.classList.add('vs-session-load-confirm');
+        const selectAll = close_button('全选', () => {
+            list.querySelectorAll('input[type=checkbox]').forEach(x => { x.checked = true; });
+            updateCount();
+        });
+        selectAll.id = 'vsSessionSelectAll';
+        const clearAll = close_button('取消全选', () => {
+            list.querySelectorAll('input[type=checkbox]').forEach(x => { x.checked = false; });
+            updateCount();
+        });
+        clearAll.id = 'vsSessionClearAll';
+        const updateCount = () => {
+            const n = list.querySelectorAll('input[type=checkbox]:checked').length;
+            selectionCount.textContent = `已选择 ${n} 张，将保留现有 ${state.imageList.length} 张`;
+            confirm.disabled = n === 0;
+            confirm.style.opacity = n ? '1' : '.45';
+            confirm.style.cursor = n ? 'pointer' : 'not-allowed';
+        };
+        list.addEventListener('change', updateCount);
+        updateCount();
+        footer.replaceChildren(
+            close_button('返回选择运行', () => render_sessions()),
+            selectAll, clearAll, confirm,
+            close_button('取消', () => overlay.remove())
+        );
+        dialog.appendChild(footer);
+    };
+
+    render_sessions();
+    overlay.appendChild(dialog);
+    overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
+    document.body.appendChild(overlay);
+}
+
+/**
+ * 把历史运行中所选的图片追加到本次运行。已有相册/当前展示/当前批注全部保留；
+ * 每张选中的历史原图 + 完整批注立即写成“本次会话”的新 dbId/v0001，旧会话只读。
+ * indexes 是历史 manifest.images 的零基下标；省略时表示该次运行的全部图片。
+ */
+async function main_load_session_from_disk(sessionDir, indexes = null) {
+    const kept = state.imageList.length;
+    if (!sessionStore.ready) return { ok: false, imported: 0, failed: 0, kept, total: kept, error: '本次运行数据库尚未就绪' };
+    try {
+        main_show_toast('正在读取数据库…', 1500);
+        const manifest = JSON.parse(await window.__TAURI__.fs.readTextFile(sessionDir + '\\manifest.json'));
+        const items = Array.isArray(manifest.images) ? manifest.images : [];
+        if (!items.length) {
+            main_show_toast('该会话没有可加载的图片', 3000);
+            return { ok: false, imported: 0, failed: 0, kept, total: kept, error: '该会话没有可加载的图片' };
+        }
+        const wanted = Array.isArray(indexes)
+            ? [...new Set(indexes.map(Number))].filter(i => Number.isInteger(i) && i >= 0 && i < items.length).sort((a, b) => a - b)
+            : items.map((_, i) => i);
+        if (!wanted.length) {
+            main_show_toast('请选择要加载的图片', 2500);
+            return { ok: false, imported: 0, failed: 0, kept, total: kept, error: '未选择图片' };
+        }
+        // 先保存当前正在编辑的图（保留 blob，不切走、不改当前角度/批注/视角）。
+        if (state.currentImage && state.currentImageIndex >= 0 && !state.isCameraOpen) {
+            const flushed = await main_session_flush_current({ release: false });
+            if (!flushed) {
+                main_show_toast('当前图片保存失败，未加载历史图片', 3500);
+                return { ok: false, imported: 0, failed: wanted.length, kept, total: kept, error: '当前图片保存失败' };
+            }
+        }
+        const imported = [];
+        const failed = [];
+        for (const index of wanted) {
+            let entry = null;
+            try {
+                entry = await sessionStore.loadSessionImage(sessionDir, items[index]);
+            } catch (e) {
+                console.error('[session] 读取历史图片失败:', items[index]?.id, e);
+                failed.push({ index, error: String(e) });
+                continue;
+            }
+            // 新 dbId 尚未写入；push 后 saveEntry 的 manifest 会自然包含已有图片与本批导入项。
+            state.imageList.push(entry);
+            const meta = await main_session_persist_entry(entry, { release: true });
+            if (meta) {
+                imported.push(entry);
+            } else {
+                const p = state.imageList.indexOf(entry);
+                if (p >= 0) state.imageList.splice(p, 1);
+                try { await sessionStore.removeEntry(entry); } catch (_) {}
+                try { await sessionStore.writeManifest(state.imageList); } catch (_) {}
+                failed.push({ index, error: '写入本次运行失败' });
+            }
+        }
+        if (imported.length) {
+            main_update_sidebar_content();
+            main_update_sidebar_selection();
+            main_update_photo_button_state();
+            // 本次运行原本一张图都没有时，载入的首张导入图可直接展示；原本有图则绝不打扰当前画面。
+            if (kept === 0 && state.currentImageIndex < 0) {
+                await main_update_image_selection(0);
+            }
+        }
+        if (failed.length) {
+            main_show_toast(`已加载 ${imported.length} 张到本次运行，${failed.length} 张读取失败；原有 ${kept} 张已保留`, 4500);
+        } else {
+            main_show_toast(`已加载 ${imported.length} 张图片到本次运行；原有 ${kept} 张已保留，后续保存只写入本次运行`, 4500);
+        }
+        return { ok: failed.length === 0 && imported.length > 0, imported: imported.length, failed: failed.length, kept, total: state.imageList.length, sessionId: sessionStore.info?.id || null };
+    } catch (e) {
+        console.error('加载数据库失败:', e);
+        main_show_toast(`加载数据库失败：${e}`, 4000);
+        return { ok: false, imported: 0, failed: 0, kept, total: state.imageList.length, error: String(e) };
+    }
+}
+
+/** 主菜单「恢复出厂设置」：清空软件数据（不含用户 Pictures），重启后生效。 */
+async function main_handle_factory_reset() {
+    main_hide_menu();
+    const ok = window.confirm('恢复出厂设置会删除全部设置、运行数据库、日志、缓存和主题，且不可恢复。\n用户“图片”目录中已有的导出图片不会被删除。\n\n确定继续吗？');
+    if (!ok) return;
+    try {
+        if (state.currentImage && state.currentImageIndex >= 0 && !state.isCameraOpen) {
+            await main_session_flush_current({ release: false });
+        }
+        await window.__TAURI__.core.invoke('factory_reset_all');
+        await window.__TAURI__.core.invoke('app_restart_process');
+    } catch (e) {
+        console.error('恢复出厂失败:', e);
+        main_show_toast(`恢复出厂失败：${e}`, 4000);
+    }
 }
 
 async function main_export_merged_image() {
@@ -4498,10 +4942,22 @@ function main_show_sidebar() {
     console.log('展开侧边栏');
 }
 
-async function main_update_image_selection(index) {
+// 串行化切图：老师连续快速点击两张缩略图时，前一次落盘/加载完成后再执行下一次，
+// 避免旧异步回调把新图状态覆盖（串图/丢版本）。
+let main_image_selection_queue = Promise.resolve();
+function main_update_image_selection(index) {
+    const run = () => main_update_image_selection_impl(index);
+    const p = main_image_selection_queue.then(run, run);
+    main_image_selection_queue = p.catch(() => {});
+    return p;
+}
+
+async function main_update_image_selection_impl(index) {
     if (index < 0 || index >= state.imageList.length) return;
     
     if (index === state.currentImageIndex && state.currentImage) {
+        // 点击同一张图 = 切回摄像头，也要先把这一张的新版本落盘并释放内存
+        await main_session_flush_current({ release: true });
         (async () => {
             try {
                 main_save_current_source_data();
@@ -4544,12 +5000,20 @@ async function main_update_image_selection(index) {
     if (!imgData.sourceId) {
         imgData.sourceId = main_create_source_id('pic');
     }
+    if (!imgData.full || imgData._released) {
+        const loaded = await sessionStore.ensureEntryLoaded(imgData);
+        if (!loaded) {
+            main_show_toast('无法从本次运行数据库读取这张图片', 3000);
+            return;
+        }
+    }
     
     await main_update_source(imgData.sourceId);
     
     const img = new Image();
     img.onload = async () => {
         state.currentImage = img;
+        imgData._released = false;
         
         if (state.isCameraOpen) {
             await main_update_camera_state(false);
@@ -4592,6 +5056,9 @@ function main_delete_image(index) {
     }
     
     state.imageList.splice(index, 1);
+    if (imgData.dbId && sessionStore.ready) {
+        sessionStore.removeEntry(imgData).then(() => sessionStore.writeManifest(state.imageList)).catch(() => {});
+    }
     
     if (state.currentImageIndex === index) {
         if (state.imageList.length > 0) {
@@ -5228,7 +5695,10 @@ async function main_load_image() {
         const files = Array.from(e.target.files);
         if (files.length === 0) return;
         
-        // 保存当前源数据，确保切换前批注不丢失
+        // 保存当前图的新版本并释放，确保切换前批注不丢失
+        if (state.currentImage && state.currentImageIndex >= 0 && !state.isCameraOpen) {
+            await main_session_flush_current({ release: true });
+        }
         if (currentSourceId) {
             main_save_current_source_data();
         }
@@ -5263,6 +5733,7 @@ async function main_load_image() {
             });
         }
         
+        const addedEntries = [];
         for (let i = 0; i < imageDataList.length; i++) {
             const imgData = imageDataList[i];
             const isLast = (i === imageDataList.length - 1);
@@ -5283,8 +5754,8 @@ async function main_load_image() {
                 name: imgData.name,
                 width: img.width,
                 height: img.height,
-                strokeHistory: [],
-                baseImageURL: null,
+                _restoreStrokes: [],
+                _restoreView: null,
                 viewState: {
                     scale: main_default_scale(),
                     canvasX: -(DRAW_CONFIG.canvasW - DRAW_CONFIG.screenW) / 2,
@@ -5293,10 +5764,13 @@ async function main_load_image() {
                 rotation: 0,
                 sourceId: main_create_source_id('pic')
             };
+            newImgData._restoreView = newImgData.viewState;
+            addedEntries.push(newImgData);
             
             state.imageList.push(newImgData);
             state.currentImageIndex = state.imageList.length - 1;
             state.currentImage = img;
+            currentSourceId = newImgData.sourceId;
             state.currentFolderIndex = -1;
             state.currentFolderPageIndex = -1;
             
@@ -5317,6 +5791,19 @@ async function main_load_image() {
                 main_update_sidebar_content();
                 main_update_photo_button_state();
             }
+        }
+        // 除最后一张（当前展示）外，其余新图立即写入数据库并释放完整 blob/Image。
+        for (const e of addedEntries) {
+            if (e === addedEntries[addedEntries.length - 1]) continue;
+            await main_session_persist_entry(e, { strokes: [], release: true });
+        }
+        if (addedEntries.length > 0) {
+            const cur = addedEntries[addedEntries.length - 1];
+            // 当前图也属于当前会话数据库：先记录原图，等切走时再追加带批注的新版本。
+            cur._restoreStrokes = state.strokeHistory;
+            cur._restoreView = { scale: state.scale, canvasX: state.canvasX, canvasY: state.canvasY };
+            main_update_sidebar_content();
+            main_update_sidebar_selection();
         }
         
         // 如果显示了加载动画，无论文件数量多少，都需要隐藏
@@ -5342,11 +5829,13 @@ async function main_save_image_to_list_no_highlight(img, name, captureFilter, ro
         height: img.height,
         sourceId: main_create_source_id('pic'),
         rotation: main_normalize_rotation(rotation),
-        captureFilter: captureFilter || null
+        captureFilter: captureFilter || null,
+        _restoreStrokes: []
     };
     
     state.imageList.push(imgData);
-    
+    // 新拍的照片也进入本次运行数据库：原图 + 空批注 + 合成图，随即释放完整 blob。
+    await main_session_persist_entry(imgData, { strokes: [], release: true });
     main_update_sidebar_content();
 }
 
@@ -5417,6 +5906,186 @@ function main_delete_all_pdf_blob_urls() {
     DocLoader.revoke_all_document_blob_urls();
 }
 
+/** 调试用：批量添加简单笔画（只由 --debug-control 白名单命令触发）。 */
+async function main_debug_seed_strokes(count = 1) {
+    const n = Math.max(1, Math.min(500, Number(count) || 1));
+    const W = DRAW_CONFIG.canvasW, H = DRAW_CONFIG.canvasH;
+    for (let i = 0; i < n; i++) {
+        const row = i % 16;
+        const y = H * 0.25 + row * Math.max(8, H * 0.028);
+        const x1 = W * 0.28, x2 = W * (0.58 + (i % 5) * 0.025);
+        const width = 4 + (i % 4) * 2;
+        const stroke = {
+            type: 'draw',
+            points: [
+                { fromX: x1, fromY: y, toX: (x1 + x2) / 2, toY: y + ((i % 3) - 1) * 10 },
+                { fromX: (x1 + x2) / 2, fromY: y + ((i % 3) - 1) * 10, toX: x2, toY: y }
+            ],
+            color: DRAW_CONFIG.penColors[i % DRAW_CONFIG.penColors.length],
+            lineWidth: width,
+            eraserSize: width,
+            eraserShape: 'round',
+            eraserSpeedEnabled: false,
+            scale: 1,
+            bounds: { minX: x1 - width, minY: y - width * 2, maxX: x2 + width, maxY: y + width * 2 },
+            variableWidths: [],
+            storedWidths: [width, width]
+        };
+        const cmd = new DrawCommand({
+            stroke, strokeHistoryRef: state.strokeHistory,
+            redrawFn: () => main_render_all_strokes()
+        });
+        await history_execute_command(cmd, false);
+    }
+    await main_render_all_strokes();
+    main_update_history_button_status();
+    return { added: n, total: state.strokeHistory.length };
+}
+
+function main_debug_build_snapshot() {
+    const e = state.currentImageIndex >= 0 ? state.imageList[state.currentImageIndex] : null;
+    return {
+        ok: true,
+        timestamp: new Date().toISOString(),
+        session: sessionStore.info ? { id: sessionStore.info.id, dir: sessionStore.info.dir, ready: sessionStore.ready } : null,
+        mode: state.drawMode,
+        camera: {
+            isOpen: !!state.isCameraOpen,
+            ready: !!state.isCameraReady,
+            rotation: state.cameraRotation || 0
+        },
+        image: {
+            index: state.currentImageIndex,
+            count: state.imageList.length,
+            currentLoaded: !!state.currentImage,
+            name: e?.name || null,
+            dbId: e?.dbId || null,
+            dbVersion: e?._dbVersion || null,
+            dbVersionCount: e?._dbVersionCount || 0,
+            fullReleased: !!e?._released && !e?.full,
+            rotation: e ? main_fetch_current_image_rotation() : null,
+            strokeCount: state.strokeHistory.length
+        },
+        view: {
+            scale: state.scale, canvasX: state.canvasX, canvasY: state.canvasY,
+            canvasW: DRAW_CONFIG.canvasW, canvasH: DRAW_CONFIG.canvasH,
+            screenW: DRAW_CONFIG.screenW, screenH: DRAW_CONFIG.screenH,
+            rotationScaleLocked: !!state.rotationScaleLocked
+        },
+        history: { canUndo: history_validate_undo(), canRedo: history_validate_redo() },
+        images: state.imageList.map((im, i) => ({
+            i, name: im.name, width: im.width, height: im.height,
+            rotation: Number(im.rotation) || 0, dbId: im.dbId || null,
+            version: im._dbVersion || null, versions: im._dbVersionCount || 0,
+            fullInMemory: !!im.full && !im._released, hasThumbnail: !!im.thumbnail,
+            strokes: (im === e ? state.strokeHistory.length : (im._restoreStrokes?.length || 0))
+        })),
+        ui: {
+            blackboardOpen: !!window.blackboardManager?.is_open,
+            documentReaderOpen: !!window.documentReaderManager?.is_open,
+            sidebarOpen: !!document.querySelector('.sidebar'),
+            settingsPanelOpen: !!dom.settingsPanel?.classList.contains('visible')
+        },
+        debugLastCommand: window.__debugLastCommand || null
+    };
+}
+
+/** 初始化命令行调试控制的接收端（仅在服务端 --debug-control 开启时上报）。 */
+async function main_setup_debug_control() {
+    if (!window.__TAURI__?.core?.invoke) return;
+    let enabled = false;
+    try { enabled = await window.__TAURI__.core.invoke('debug_control_status'); } catch (_) {}
+    if (!enabled) return;
+    window.__debugControlEnabled = true;
+    let busy = false;
+    const report = async () => {
+        if (busy) return; busy = true;
+        try { await window.__TAURI__.core.invoke('debug_runtime_report', { snapshot: main_debug_build_snapshot() }); }
+        catch (_) {} finally { busy = false; }
+    };
+    await report();
+    setInterval(report, 800);
+    try {
+        await window.__TAURI__.event.listen('debug-control-command', async (event) => {
+            const cmd = event.payload || {};
+            let result = null;
+            try {
+                switch (cmd.op) {
+                    case 'snapshot':
+                        break;
+                    case 'mode':
+                        await main_update_mode(String(cmd.value || cmd.mode || 'move'));
+                        result = state.drawMode;
+                        break;
+                    case 'select':
+                        await main_update_image_selection(Number(cmd.index));
+                        result = state.currentImageIndex;
+                        break;
+                    case 'camera':
+                        await main_update_camera_state(!!cmd.value);
+                        result = !!state.isCameraOpen;
+                        break;
+                    case 'lock':
+                        result = typeof cmd.value === 'boolean' ? main_toggle_rotation_scale_lock(cmd.value) : main_toggle_rotation_scale_lock();
+                        break;
+                    case 'zoom':
+                        main_zoom_by(Number(cmd.factor) || 1.2);
+                        result = state.scale;
+                        break;
+                    case 'rotate': {
+                        const deg = Number(cmd.value) || 0;
+                        if (state.isCameraOpen) main_set_camera_rotation(deg, false);
+                        else main_set_current_image_rotation(deg);
+                        result = state.isCameraOpen ? state.cameraRotation : main_fetch_current_image_rotation();
+                        break;
+                    }
+                    case 'rotate-delta':
+                        main_rotate_selected_image_by(Number(cmd.delta) || 0);
+                        result = state.isCameraOpen ? state.cameraRotation : main_fetch_current_image_rotation();
+                        break;
+                    case 'flush':
+                        // 调试落盘不应把仍在展示的图释放掉，否则后续切图无法再次保存。
+                        result = await main_session_flush_current({ release: false });
+                        if (result) await sessionStore.writeManifest(state.imageList);
+                        break;
+                    case 'export':
+                        result = await main_handle_export_image();
+                        break;
+                    case 'load-session': {
+                        let dir = cmd.dir;
+                        if (!dir && cmd.sessionId) {
+                            const ss = await sessionStore.listSessions();
+                            dir = ss.find(s => s.id === cmd.sessionId)?.dir;
+                        }
+                        // indexes 省略=该次历史运行全部图片；导入为追加，绝不替换本次已有图片。
+                        const indexes = Array.isArray(cmd.indexes) ? cmd.indexes
+                            : (Array.isArray(cmd.images) ? cmd.images : null);
+                        result = dir ? await main_load_session_from_disk(dir, indexes)
+                            : { ok: false, imported: 0, error: '未找到历史会话' };
+                        break;
+                    }
+                    case 'undo':
+                        await main_handle_undo(); result = state.strokeHistory.length; break;
+                    case 'redo':
+                        await main_handle_redo(); result = state.strokeHistory.length; break;
+                    case 'clear':
+                        await main_delete_all_drawings(); result = state.strokeHistory.length; break;
+                    case 'seed-strokes':
+                        result = await main_debug_seed_strokes(Number(cmd.count) || 1); break;
+                    default:
+                        result = { error: 'unknown op' };
+                }
+            } catch (e) {
+                console.error('[debug-control] 命令执行失败:', e);
+                result = { error: String(e) };
+            }
+            window.__debugLastCommand = { op: cmd.op, at: new Date().toISOString(), result };
+            await report();
+        });
+    } catch (e) { console.error('[debug-control] 监听失败:', e); }
+}
+window.main_setup_debug_control = main_setup_debug_control;
+
 window.main_setup_all_events = main_setup_all_events;
 window.main_setup_pdf_file_open = main_setup_pdf_file_open;
 window.main_init_camera = main_init_camera;
@@ -5454,6 +6123,8 @@ window.main_set_current_image_rotation = main_set_current_image_rotation;
 window.main_rotate_selected_image_by = main_rotate_selected_image_by;
 window.main_update_image_rotation_transform = main_update_image_rotation_transform;
 window.main_sync_rotation_ui = main_sync_rotation_ui;
+window.main_load_session_from_disk = main_load_session_from_disk;
+window.main_show_load_database_dialog = main_show_load_database_dialog;
 window.StrokeQuadTree = StrokeQuadTree;
 
 /** 同步所有 overlay DPR（主界面 + 阅读器 + 黑板） */

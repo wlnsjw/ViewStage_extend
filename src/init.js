@@ -224,47 +224,8 @@ async function settings_load_camera_config() {
                 DRAW_CONFIG.overlayDpr = Number(settings.overlayDpr) || 1;
             }
 
-            if (settings.penWidth !== undefined) {
-                DRAW_CONFIG.penWidth = Number(settings.penWidth) || 5;
-            }
-            if (settings.eraserSize !== undefined) {
-                DRAW_CONFIG.eraserSize = Number(settings.eraserSize) || 15;
-            }
-
-            if (settings.penColors && Array.isArray(settings.penColors)) {
-                DRAW_CONFIG.penColors = settings.penColors.map(color => {
-                    if (typeof color === 'object' && color !== null) {
-                        const r = Number(color.r) || 0;
-                        const g = Number(color.g) || 0;
-                        const b = Number(color.b) || 0;
-                        return window.main_calc_rgb_to_hex(r, g, b);
-                    }
-                    return typeof color === 'string' ? color : '#000000';
-                });
-                window.main_update_color_buttons();
-            }
-
-            // 恢复上次使用的自定义画笔颜色（任意颜色调色盘）
-            if (settings.penLastCustomColor && typeof window.main_restore_custom_color === 'function') {
-                window.main_restore_custom_color(settings.penLastCustomColor);
-            }
-            if (settings.penSizePresets && Array.isArray(settings.penSizePresets)) {
-                DRAW_CONFIG.penSizePresets = settings.penSizePresets
-                    .map(v => Number(v))
-                    .filter(v => v > 0 && v < 500);
-                if (DRAW_CONFIG.penSizePresets.length === 0) {
-                    DRAW_CONFIG.penSizePresets = [2, 5, 10, 15, 21];
-                }
-            }
-
-            if (settings.eraserSizePresets && Array.isArray(settings.eraserSizePresets)) {
-                DRAW_CONFIG.eraserSizePresets = settings.eraserSizePresets
-                    .map(v => Number(v))
-                    .filter(v => v > 0 && v < 500);
-                if (DRAW_CONFIG.eraserSizePresets.length === 0) {
-                    DRAW_CONFIG.eraserSizePresets = [5, 15, 25, 38, 50];
-                }
-            }
+            // 画笔颜色/粗细、橡皮大小、调色板及预设均不持久化：
+            // 每次启动一律使用 DRAW_CONFIG 的内置默认值，设置页改动仅本次运行有效。
 
             if (settings.frameRateMode !== undefined) {
                 if (window.batchDrawManager) {
@@ -414,6 +375,24 @@ async function main_init_all() {
             dir_init_cache_path(),
             settings_load_camera_config()
         ]);
+        // 本次运行数据库：创建/恢复会话目录，并写入启动时的个性化设置快照。
+        try {
+            if (window.__sessionStore) {
+                await window.__sessionStore.init();
+                const persisted = await window.getSettings();
+                await window.__sessionStore.writeSettingsSnapshot((persisted && persisted.settings) || {}, {
+                    penColor: window.DRAW_CONFIG?.penColor || null,
+                    penColors: window.DRAW_CONFIG?.penColors || [],
+                    penWidth: window.DRAW_CONFIG?.penWidth,
+                    eraserSize: window.DRAW_CONFIG?.eraserSize,
+                    penSizePresets: window.DRAW_CONFIG?.penSizePresets || [],
+                    eraserSizePresets: window.DRAW_CONFIG?.eraserSizePresets || [],
+                    note: '画笔颜色/粗细/橡皮/预设仅本次运行有效，不写入 config.json'
+                });
+            }
+        } catch (e) {
+            console.error('[init] 会话数据库初始化失败:', e);
+        }
         console.log(`[init] settings+dirs parallel done in ${(performance.now() - t_parallel).toFixed(0)}ms`);
 
         app_emit_splash_progress(2, '正在加载组件...');
@@ -449,6 +428,8 @@ async function main_init_all() {
         const t_events = performance.now();
         window.main_setup_all_events();
         console.log(`[init] setup_all_events done in ${(performance.now() - t_events).toFixed(0)}ms`);
+        // 仅当以 --debug-control 启动时，主界面才开始向本机调试端口上报状态。
+        window.main_setup_debug_control?.().catch(e => console.warn('[init] debug control init failed:', e));
 
         const t_snapshot = performance.now();
         await draw_save_snapshot();

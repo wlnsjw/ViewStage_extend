@@ -640,6 +640,20 @@ body {
     border-color: var(--color-hairline);
 }
 
+/* Windows 10 风格：选中的工具栏图标底部出现一条蓝色底座下划线 */
+.toolbar-btn.active::after,
+.toolbar-btn.primary-btn::after {
+    content: '';
+    position: absolute;
+    left: 7px;
+    right: 7px;
+    bottom: 2px;
+    height: 3px;
+    border-radius: 2px 2px 0 0;
+    background: var(--color-brand-accent, #0078d4);
+    pointer-events: none;
+}
+
 .toolbar-btn svg {
     width: calc(18px * var(--vs-toolbar-scale));
     height: calc(18px * var(--vs-toolbar-scale));
@@ -813,7 +827,7 @@ body {
     right: 4px;
     display: flex;
     gap: 4px;
-    opacity: 0;
+    opacity: 1;
     transition: opacity 0.15s ease;
 }
 
@@ -1431,6 +1445,23 @@ body {
 
 .settings-reset-btn:active {
     transform: scale(0.96);
+}
+
+/* 导出是设置面板中的整行按钮，不能沿用 .settings-btn 的 36px 方块尺寸，
+   否则长文字会竖排溢出并盖住上方的滑块/开关。 */
+.settings-export-btn {
+    width: 100%;
+    height: auto;
+    min-height: 36px;
+    padding: 8px 14px;
+    gap: 2px;
+    font-size: 13px;
+    line-height: 1.25;
+    white-space: nowrap;
+}
+
+.settings-export-btn img {
+    flex: 0 0 auto;
 }
 
 /* ===== 菜单弹出 ===== */

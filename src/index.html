@@ -109,6 +109,12 @@
                     </div>
                 </div>
                 <div class="settings-row settings-reset-row">
+                    <button class="settings-btn settings-export-btn" id="btnExport" title="把本次运行的全部照片和批注导出到图片目录">
+                        <img data-icon="file-earmark-image-fill" width="16" height="16" alt="导出图片" style="vertical-align:middle;margin-right:4px">
+                        导出本次运行
+                    </button>
+                </div>
+                <div class="settings-row settings-reset-row">
                     <button class="settings-btn settings-reset-btn" id="btnResetSliders">重置图片设置</button>
                 </div>
             </div>
@@ -128,6 +134,10 @@
                             <img data-icon="eraser" width="16" height="16" alt="橡皮">
                             <span data-i18n="toolbar.eraser">橡皮</span>
                         </button>
+                        <button class="toolbar-btn function-btn" data-bb-mode="region" id="bbBtnRegionErase">
+                            <img data-icon="eraser-region" width="16" height="16" alt="圈选擦除">
+                            <span data-i18n="toolbar.regionErase">圈选擦除</span>
+                        </button>
                         <button class="toolbar-btn" id="bbUndo">
                             <img data-icon="undo" width="16" height="16" alt="撤销">
                             <span data-i18n="toolbar.undo">撤销</span>
@@ -135,6 +145,18 @@
                         <button class="toolbar-btn" id="bbRedo">
                             <img data-icon="arrow-repeat" width="16" height="16" alt="恢复">
                             <span data-i18n="toolbar.redo">恢复</span>
+                        </button>
+                        <button class="toolbar-btn" id="bbZoomOut" title="缩小黑板">
+                            <img data-icon="zoom-out" width="16" height="16" alt="缩小">
+                            <span>缩小</span>
+                        </button>
+                        <button class="toolbar-btn" id="bbZoomIn" title="放大黑板">
+                            <img data-icon="zoom-in" width="16" height="16" alt="放大">
+                            <span>放大</span>
+                        </button>
+                        <button class="toolbar-btn" id="bbBtnRotateLock" aria-pressed="false" title="锁定黑板的二指缩放">
+                            <img data-icon="lock" width="16" height="16" alt="旋转缩放锁定">
+                            <span>锁定</span>
                         </button>
                         <div class="toolbar-separator"></div>
                         <button class="toolbar-btn" id="bbPagePrev" disabled>
@@ -232,7 +254,7 @@
                         <span data-i18n="toolbar.eraser">橡皮</span>
                     </button>
                     <button class="toolbar-btn function-btn" id="btnRegionErase" data-mode="region">
-                        <img data-icon="shapes" width="16" height="16" alt="圈选擦除">
+                        <img data-icon="eraser-region" width="16" height="16" alt="圈选擦除">
                         <span data-i18n="toolbar.regionErase">圈选擦除</span>
                     </button>
                     <button class="toolbar-btn function-btn" id="btnUndo">
@@ -242,6 +264,18 @@
                     <button class="toolbar-btn function-btn" id="btnRedo">
                         <img data-icon="arrow-repeat" width="16" height="16" alt="恢复">
                         <span data-i18n="toolbar.redo">恢复</span>
+                    </button>
+                    <button class="toolbar-btn function-btn" id="btnZoomOut" title="缩小（滚轮/二指缩放不受锁定影响）">
+                        <img data-icon="zoom-out" width="16" height="16" alt="缩小">
+                        <span>缩小</span>
+                    </button>
+                    <button class="toolbar-btn function-btn" id="btnZoomIn" title="放大">
+                        <img data-icon="zoom-in" width="16" height="16" alt="放大">
+                        <span>放大</span>
+                    </button>
+                    <button class="toolbar-btn function-btn" id="btnRotateLock" aria-pressed="false" title="锁定二指旋转和缩放（滚轮/按钮缩放仍可用）">
+                        <img data-icon="lock" width="16" height="16" alt="旋转缩放锁定">
+                        <span>锁定</span>
                     </button>
                     
                     <button class="toolbar-btn function-btn" id="btnBlackboard">
@@ -255,15 +289,6 @@
                         <img data-icon="camera" width="16" height="16" alt="拍照">
                         <span data-i18n="toolbar.photo">拍照</span>
                     </button>
-                    <button class="toolbar-btn function-btn" id="btnSwitchCamera">
-                        <img data-icon="video" width="16" height="16" alt="切换摄像头">
-                        <span data-i18n="toolbar.switchCamera">切换摄像头</span>
-                    </button>
-                    <button class="toolbar-btn function-btn" id="btnExport">
-                        <img data-icon="file-earmark-image-fill" width="16" height="16" alt="导出图片">
-                        <span data-i18n="toolbar.exportImage">导出图片</span>
-                    </button>
-                    
                     <button class="toolbar-btn function-btn" id="btnLight">
                         <img data-icon="light-off" width="16" height="16" alt="展台灯">
                         <span data-i18n="toolbar.light">展台灯</span>

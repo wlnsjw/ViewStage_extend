@@ -1,131 +1,117 @@
 <div align="center">
-   <img src="https://github.com/ospneam/ViewStage/blob/main/src-tauri/icons/Square1024x1024Logo.png" width=15%>
-   <h1>ViewStage</h1>
-   <p>基于 <strong>Tauri v2</strong> 构建的桌面实物展台与演示批注应用，适用于教学、会议、产品展示等多种场景。</p>
-   <p>无需 Node.js 构建前端 — 原生 ES Module 直接加载，零 bundler 依赖。</p>
-   <p>此项目目前进入维护模式暂缓更新，只进行必要功能修复</p>
-   <p>目前此项目计划迁移到自研ZephyraUI，预计于2027年2月发布第一个Pre-release版本</p>
+  <img src="src-tauri/icons/Square1024x1024Logo.png" width="16%" alt="ViewStage 图标">
+  <h1>ViewStage · 教室展台版</h1>
+  <p>面向教室实物展台、课堂演示与屏幕批注的 Windows 桌面应用。</p>
+  <p>基于 <a href="https://github.com/SECTL/ViewStage"><strong>ViewStage</strong></a>（Tauri v2 + 原生 JavaScript）扩展，重点完善<strong>会话版本数据库、按图追加导入、可撤销批注与黑板手势</strong>。</p>
 </div>
 
 <p align="center">
-    <img src="https://img.shields.io/github/v/release/SECTL/ViewStage" alt="版本">
-    <img src="https://img.shields.io/badge/Tauri-2-ffc131.svg" alt="Tauri v2">
-    <img src="https://img.shields.io/github/license/SECTL/ViewStage" alt="许可证">
+  <a href="https://github.com/wlnsjw/ViewStage_extend/releases/latest"><img src="https://img.shields.io/github/v/release/wlnsjw/ViewStage_extend?display_name=tag&label=最新发布" alt="最新发布"></a>
+  <img src="https://img.shields.io/badge/平台-Windows%2010%2F11%20x64-0078D4.svg" alt="Windows 10/11 x64">
+  <img src="https://img.shields.io/badge/Tauri-2-ffc131.svg" alt="Tauri v2">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/wlnsjw/ViewStage_extend" alt="许可证"></a>
 </p>
 
+## 下载与运行
 
-## 功能概览
+**推荐下载**：[最新 Release](https://github.com/wlnsjw/ViewStage_extend/releases/latest) 中的 `ViewStage-classroom-win-x64.zip`（Windows 便携完整包）。
 
-| 类别 | 功能 |
-|------|------|
-| 📷 **摄像头** | 实时画面采集，多设备/分辨率切换，旋转/镜像/黑白/亮度对比度调节，降噪，最小化自动关开 |
-| 🖼 **图片** | 导入本地图片，缩略图侧边栏，旋转/居中/删除 |
-| 📄 **文档** | PDF.js 渲染 PDF；PowerShell COM 自动转换 Word（Office/WPS/LibreOffice）为 PDF；系统文件关联 |
-| ✏️ **批注** | 移动/批注/橡皮擦三模式，压感笔锋，Catmull-Rom 平滑，自定义颜色粗细，笔画分割擦除 |
-| ↩️ **撤销** | Command 模式撤销重做，上限 50 步，超限自动压缩快照 |
-| 🎨 **主题** | 深色/浅色双内置主题，支持 .vst 自定义导入，实时切换 |
-| 🌐 **国际化** | 简体中文、繁体中文、英文、日语、韩语、法语、德语、西班牙语、俄语（9 种语言） |
-| ⚙️ **设置** | 画布/画笔/信号源/文件关联/缓存/日志管理，设置导入导出 JSON |
-| 🔄 **更新** | 检查 GitHub Release，多镜像下载，进度条，自动安装 |
-| 📸 **截图** | 画布合并导出 PNG，摄像头帧捕获，源切换自动保存批注快照 |
-| 🧩 **源管理** | 摄像头/图片/文档三源统一管理，缩放状态与批注自动保存恢复 |
-| 🖥 **渲染** | 双图层 + 平铺渲染 + 动态 DPR + 四叉树索引 + 自适应帧率 |
-| 📱 **手机互联** | LAN 局域网连接，UDP 自动发现，远程控制（翻页/批注/截图等 18 种操作），文件上传，手机摄像头推流（JPEG + H.264） |
-| 💡 **展台灯** | Seewo 文档摄像头灯光控制，USB HID 协议，支持 12 款型号，自动检测连接状态 |
-| 🖤 **黑板** | 全屏黑板模式，多页绘图，独立绘图引擎 |
-| ✋ **手掌擦除** | 多触点手掌识别，自动切换橡皮擦模式 |
-| 🚀 **其他** | OOBE 首次引导、Splashscreen 启动屏、无框全屏窗口 |
+1. 将压缩包完整解压到一个可写目录，不要只拖出 `ViewStage.exe` 单独运行。
+2. 确认同目录有 `WebView2Loader.dll`，然后运行 `ViewStage.exe`。首次启动可跟随欢迎引导完成设置。
+3. 系统要求：Windows 10/11 x64；需要 Microsoft Edge WebView2 Runtime（Windows 11 通常已自带，缺失时可从[微软官网](https://developer.microsoft.com/microsoft-edge/webview2/)安装）。
+4. 本发布包是便携版，不是安装程序，目前未做代码签名；Windows SmartScreen 可能提示未知发布者，请先核对 SHA-256 校验文件再决定是否运行。
+5. 升级或迁移前先关闭程序并备份 `ViewStage-data`；**不要用新版本的程序目录覆盖或删除旧的数据目录**。
 
-## 技术栈
+发布附件还包括原始 `ViewStage.exe`、源码改动包和 `SHA256SUMS.txt`。源码也可通过 GitHub 的 **Code → Download ZIP** 或按标签下载。
 
-| 层级 | 技术 |
-|------|------|
-| **前端** | Vanilla HTML5 + CSS3 + JavaScript (ES Module) — 无 bundler、无 Node.js 构建 |
-| **后端** | Rust |
-| **桌面框架** | Tauri v2 |
-| **PDF 渲染** | PDF.js |
-| **Word 转换** | PowerShell COM 互操作 (Office/WPS/LibreOffice) |
-| **日志** | simplelog |
+## 这个版本改了什么
 
+本仓库不是只改界面的主题包，而是在上游 `v0.23.1` 上完成的教室场景增强分支。完整设计与验收记录见 [改动说明](改动说明.md)，面向使用者的步骤见 [使用说明](使用说明.md)。
 
-> 项目无需 `npm` / `package.json`，前端直接以 ES Module 方式加载。
+### 会话版本数据库：每次运行独立、每张图片独立
 
-## 运行条件
+- 每次启动创建本次运行的会话目录，图片在**本次运行**中按 `dbId` 独立存储；切换图片、编辑角度、批注和滤镜不会串到其他图片。
+- 切到别的图或返回摄像头前，先把当前图保存为新的 `vNNNN` 版本；**旧版本不自动清理**，即使本次没有改动也会留下新版本。
+- 每张图片只有当前版本常驻内存；保存版本包含原图、完整笔迹、渲染后的成品与元数据，恢复时从本次运行数据库读取。
+- 批注不再截断到 50 步。完整 `strokes` 在保存、恢复、合成和导出间保持一致，清空批注也可撤销；切图、关闭、导出前都会落盘。
+- 正常关闭和切换有保障；强制结束进程或断电无法保证最后一次尚未落盘的编辑，请使用主菜单的「关闭」。
 
-### 系统要求
+### 加载数据库：逐张勾选，只追加所选图片
 
-- **操作系统**：Windows 10 或更高版本、Linux（x86_64）
-- **运行时**：WebView2（[下载地址](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section)）
+- 主菜单 **加载数据库** → 选一次历史运行 → 该次运行的图片以**独立复选框**列出，**默认全部不选**。
+- 可只选其中一张或几张，也可全选、取消全选；底部实时显示「已选择 N 张，将保留现有 M 张」。
+- 点「加载所选」只把勾选的图片追加为**本次运行的新副本**（新 `dbId`、本次 `v0001`），保留原图、完整批注、旋转角度和滤镜。现有相册的顺序、当前图片、当前画面和批注不变，历史运行只读。
+- 只有当前相册为空时才自动显示第一张导入图。之后编辑、切图或保存只在本次运行下写入 `v0002…`，不会改写历史运行。
 
-### 硬件要求
+### 导出本次运行
 
-- **摄像头**：用于展台功能（可选）
-- **内存**：建议 4GB 以上
-- **存储**：约 100MB（含运行时）
+- 主菜单 **导出本次运行** 会把本次相册逐张导出；每张图一个子目录，包含 `original.png`、`annotations.json` 与 `annotated.png`，不修改原图。
+- 优先写入用户 `Pictures\ViewStage导出\<会话ID>\NNN_名称\`。如果当前程序进程无权写入 `Pictures`，会自动改存程序旁的 `ViewStage-exports\ViewStage导出\...`，并在界面提示实际路径；写失败会明确报错，不会假报导出成功。
+- **本机验收说明**：打包所用的这台 Windows 上，最终程序进程仍被系统拦截对 `Pictures` 的直接写入，因此实测使用了上述兜底路径。要直写 `Pictures`，需要管理员在 Windows 安全中心允许该程序访问受控文件夹后重启复测；这属于外部访问控制，不是导出内容或目录结构失败。
 
-### 可选依赖
+### 教学互动与批注
 
-- **Microsoft Office** / **WPS Office** / **LibreOffice**：用于 Word 文档转换
+- **任意角度旋转**：图片模式双指旋转写入各自的角度；角度滑块按下即跳；按旋转后的外接框适配，不截掉角，窗口缩放仍保持视图中心。
+- **缩放与锁定**：主工具栏与小黑板新增放大/缩小按钮（中心锚点 ×1.2）和旋转缩放锁；锁定时双指仍可平移，按钮和滚轮缩放仍可用。
+- **可撤销的擦除**：主画面与小黑板支持批注、橡皮、圈选擦除、清空等操作的撤销/重做。
+- **小黑板手势修复**：圈选预览 SVG 常驻并延后到下一帧渲染，修复真实鼠标手势只采到零星点的问题。实机确认圈选能擦掉红色笔迹，撤销可恢复，重做可再次擦除。
+- **恢复出厂设置**：移至「设置 → 应用」底部，带明确中文确认弹窗。清除范围是程序自己的会话数据库、配置、日志、缓存、主题与 WebView 数据，不影响 `Pictures` 或兜底的 `ViewStage-exports`，确认后自动重启；执行前请先导出需要保留的内容。
 
-## 开发环境要求
+### 便携与界面调整
 
-- **Rust**（稳定版，[安装](https://rustup.rs/)）
-- **Tauri CLI**：`cargo install tauri-cli --locked`
-- **Cargo**（随 Rust 一起安装）
+- 配置、日志、缓存、主题、WebView2 数据及会话库统一放在程序旁的 **`ViewStage-data`**，不再分散到用户 `AppData`；整个文件夹可随程序迁移（备份前请先关闭程序）。
+- 主菜单精简为 **设置 / 加载数据库 / 导出本次运行 / 关闭**；切换摄像头入口移到设置窗口的「展台及摄像头」页；齿轮设置弹窗底部是整行「导出」按钮。
+- 工具栏激活态使用蓝色短底条，删除按钮常显且更易辨认；笔色、粗细等临时笔迹偏好不再被持久保存，但本次使用仍然生效，也不会污染下次启动。
+- 摄像头实时画面、旋转/镜像/滤镜、PDF 与 Word 文档转换、多语言、主题、手机互联、展台灯等上游能力继续保留，具体以 [使用说明](使用说明.md) 为准。
 
-## 构建与运行
+## 数据放在哪里
+
+`ViewStage-data` 与程序放在同一目录，恢复出厂或手动删除它前请确认已备份：
+
+```text
+ViewStage-data/
+└─ sessions/
+   └─ YYYY-MM-DD_HH-MM-SS/          每次运行独立目录
+      ├─ session.json
+      ├─ manifest.json               当前各图的最新版本指针
+      ├─ settings.snapshot.json
+      ├─ run.log
+      └─ images/<图片ID>/versions/vNNNN/
+         ├─ original.png             未批注、未旋转的原图
+         ├─ annotations.json         完整 strokes、角度、滤镜与视图信息
+         ├─ annotated.png            应用旋转/滤镜/批注后的成品
+         └─ meta.json
+```
+
+- 数据是软件可读的目录格式；如需人工备份，请关闭程序后整体复制 `ViewStage-data`，不要只拷贝某张缩略图。
+- 恢复出厂会清空整个会话库且不可撤销；它不会删除程序文件、用户自己的图片、`Pictures` 或程序旁的 `ViewStage-exports`。
+- 程序旁的 `ViewStage-exports`、`Pictures\ViewStage导出` 是用户导出成品，不属于会话数据库。
+
+## 从源码构建
+
+前端是原生 ES Module，直接由 WebView 加载，**不需要 Node.js、npm 或 bundler**。
 
 ```bash
-# 开发模式（热重载）
+# 需要 Rust 稳定版与 Tauri CLI：cargo install tauri-cli --locked
 cargo tauri dev
 
 # 生产构建
 cargo tauri build
 ```
 
-CI 触发器：推送 `v*` 标签或手动触发。
+- 源码位于 [`src/`](src) 与 [`src-tauri/`](src-tauri)；本分支的 Windows 交付使用 Rust GNU 工具链实际编译、启动和验收。仓库也保留了上游的 GitHub Actions 工作流，但本发布附件是经完整实测的 Windows 构建，不是 CI 的未经核验产物。
+- 改动设计和回归记录（含最终二进制的 SHA-256、1007 项模块/静态检查，以及实际界面验收）见 [改动说明](改动说明.md) 第九节。
+- 这是独立的社区扩展分支，不是 SECTL 官方发布。上游项目与许可证信息见 [SECTL/ViewStage](https://github.com/SECTL/ViewStage) 和 [LICENSE](LICENSE)。
 
-## 许可证
+## 已知边界
 
-本项目采用开源许可证，详见 [LICENSE](LICENSE) 文件。使用本仓库代码构建的应用也必须开源。
+- 直接强杀或断电可能丢失最后未落盘的编辑；请在主菜单正常关闭。
+- 若程序目录只读、磁盘已满或会话文件损坏，软件无法保证保存，会明确提示失败。
+- `--debug-control` 调试接口只监听本机且必须显式开启，没有鉴权；普通启动不开启，测试结束请退出应用。课堂日常使用不要启用调试参数。
+- 本分支未改动上游在线检查更新地址；请从本仓库的 [Releases](https://github.com/wlnsjw/ViewStage_extend/releases) 获取和核对本版本，不要误装上游或来源不明的二进制。
 
-## 致谢
+## 许可证与致谢
 
-### 核心框架
+本项目遵循 [Apache-2.0](LICENSE) 许可证，保留上游版权与署名；再分发或基于本仓库代码构建的应用也须遵守许可证的开源与声明要求。
 
-- [Tauri](https://tauri.app/) — 构建更安全、更轻量的桌面应用
-- [Tokio](https://tokio.rs/) — Rust 异步运行时
-
-### 前端库
-
-- [PDF.js](https://mozilla.github.io/pdf.js/) — Mozilla 的 PDF 渲染库
-
-### Rust 库
-
-- [image](https://github.com/image-rs/image) — 图像编解码与处理
-- [imageproc](https://github.com/image-rs/imageproc) — 图像处理算法
-- [serde](https://serde.rs/) — 序列化框架
-- [rayon](https://github.com/rayon-rs/rayon) — 数据并行计算
-- [chrono](https://github.com/chronotope/chrono) — 日期时间库
-- [reqwest](https://github.com/seanmonstar/reqwest) — HTTP 客户端
-- [winreg](https://github.com/gentoo90/winreg-rs) — Windows 注册表操作（文件关联）
-- [simplelog](https://github.com/dermesser/simplelog) — 日志记录
-- [windows-sys](https://github.com/microsoft/windows-rs) — Windows API 绑定（内存清理 FFI）
-- [axum](https://github.com/tokio-rs/axum) — HTTP 服务器框架（手机互联）
-- [hidapi](https://github.com/ruabmbua/hidapi-rs) — USB HID 设备通信（展台灯控制）
-- [tower-http](https://github.com/tower-rs/tower-http) — HTTP 中间件（CORS）
-- [local-ip-address](https://github.com/EstebanBorai/local-ip-address) — 本机 IP 地址检测
-- [sysinfo](https://github.com/GuillaumeGomez/sysinfo) — 系统信息获取
-
-### Tauri 插件
-
-- [tauri-plugin-opener](https://github.com/tauri-apps/plugins-workspace) — 文件打开
-- [tauri-plugin-fs](https://github.com/tauri-apps/plugins-workspace) — 文件系统
-- [tauri-plugin-dialog](https://github.com/tauri-apps/plugins-workspace) — 对话框
-- [tauri-plugin-single-instance](https://github.com/tauri-apps/plugins-workspace) — 单实例
-
-感谢所有开源社区的贡献！
-
-## 更新日志
-
-完整更新日志请查看 [GitHub Releases](https://github.com/SECTL/ViewStage/releases)。
+感谢 [SECTL/ViewStage](https://github.com/SECTL/ViewStage) 及其上游作者。主要技术：Tauri v2、Rust、原生 HTML/CSS/JavaScript、PDF.js、simplelog、image/imageproc、axum、hidapi 等；完整依赖与版权信息见仓库源码及 `Cargo.lock`。
