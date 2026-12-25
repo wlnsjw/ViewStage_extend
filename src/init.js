@@ -48,6 +48,7 @@ function dom_init_all() {
     const dom = window.dom;
     dom.canvasContainer = document.getElementById('canvasContainer');
     dom.canvasWrapper = document.getElementById('canvasWrapper');
+    dom.canvasRotator = document.getElementById('canvasRotator');
     dom.imageElement = document.getElementById('imageElement');
     dom.cameraVideo = document.getElementById('cameraVideo');
     dom.eraserHint = document.getElementById('eraserHint');
@@ -143,7 +144,7 @@ function canvas_init_all() {
     dom.canvasWrapper.style.width = DRAW_CONFIG.canvasW + 'px';
     dom.canvasWrapper.style.height = DRAW_CONFIG.canvasH + 'px';
 
-    window.tileRenderer.init_tiles(dom.canvasWrapper);
+    window.tileRenderer.init_tiles(dom.canvasRotator || dom.canvasWrapper);
 
     if (window.batchDrawManager) {
         window.batchDrawManager.init_overlay(container, screenW, screenH, DRAW_CONFIG.dpr);
@@ -186,6 +187,7 @@ async function settings_load_camera_config() {
                 state.cameraWidth = Number(settings.cameraWidth) || null;
                 state.cameraHeight = Number(settings.cameraHeight) || null;
             }
+            state.cameraResolutionMode = settings.cameraResolutionMode === 'fixed' ? 'fixed' : 'adaptive';
 
             if (settings.defaultRotation !== undefined) {
                 state.cameraRotation = Number(settings.defaultRotation) || 0;

@@ -1,3 +1,5 @@
+import { normalizeCameraResolutionMode, chooseAdaptiveCameraResolution } from './camera-resolution.js';
+
 export class CameraManager {
     constructor(deps) {
         this.d = deps;
@@ -32,10 +34,6 @@ export class CameraManager {
             return;
         }
 
-        // 如果没有保存的分辨率，探测摄像头能力以获取最高分辨率
-        let maxW = state.cameraWidth;
-        let maxH = state.cameraHeight;
-
         // 确定目标设备 ID
         let targetDeviceId = state.defaultCameraId;
         if (!targetDeviceId) {
@@ -57,56 +55,99 @@ export class CameraManager {
             } catch (_) {}
         }
 
-        // 探测目标摄像头的最高分辨率
-        if (!maxW && targetDeviceId) {
-            try {
-                const probe = await navigator.mediaDevices.getUserMedia({
-                    video: { deviceId: { exact: targetDeviceId } },
-                    audio: false
-                });
-                const track = probe.getVideoTracks()[0];
-                const caps = track.getCapabilities();
-                probe.getTracks().forEach(t => t.stop());
-                if (caps.width?.max) maxW = caps.width.max;
-                if (caps.height?.max) maxH = caps.height.max;
-            } catch (_) {}
-        }
-
-        let constraints;
-        if (targetDeviceId) {
-            const vc = { deviceId: { exact: targetDeviceId } };
-            if (maxW) vc.width = { ideal: maxW };
-            if (maxH) vc.height = { ideal: maxH };
-            constraints = { video: vc, audio: false };
-        } else if (maxW && maxH) {
-            constraints = {
-                video: {
-                    width: { ideal: maxW },
-                    height: { ideal: maxH },
-                    facingMode: state.useFrontCamera ? 'user' : 'environment'
-                },
-                audio: false
-            };
-        } else {
-            constraints = {
-                video: { facingMode: state.useFrontCamera ? 'user' : 'environment' },
-                audio: false
-            };
-        }
-
         let stream;
-        try {
-            stream = await navigator.mediaDevices.getUserMedia(constraints);
-        } catch (constraintError) {
-            if (constraintError.name === 'OverconstrainedError') {
-                console.warn('指定摄像头不可用，使用默认摄像头');
-                stream = await navigator.mediaDevices.getUserMedia({
-                    video: true,
-                    audio: false
-                });
-            } else {
-                throw constraintError;
+        const resolutionMode = normalizeCameraResolutionMode(state.cameraResolutionMode);
+        if (resolutionMode === 'adaptive') {
+            // 自适应：先用设备/默认约束取流，再按该摄像头的真实能力与显示区域
+            // applyConstraints 到合适的常用档位；不把旧的固定数字写进约束。
+            const baseVideo = targetDeviceId
+                ? { deviceId: { exact: targetDeviceId } }
+                : { facingMode: state.useFrontCamera ? 'user' : 'environment' };
+            try {
+                stream = await navigator.mediaDevices.getUserMedia({ video: baseVideo, audio: false });
+            } catch (constraintError) {
+                if (constraintError.name === 'OverconstrainedError') {
+                    console.warn('指定摄像头不可用，使用默认摄像头');
+                    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+                } else {
+                    throw constraintError;
+                }
             }
+            const track = stream.getVideoTracks()[0];
+            let picked = null;
+            try {
+                const caps = track?.getCapabilities?.() || {};
+                const initial = track?.getSettings?.() || {};
+                picked = chooseAdaptiveCameraResolution({
+                    maxWidth: caps.width?.max || initial.width,
+                    maxHeight: caps.height?.max || initial.height,
+                    viewportWidth: window.innerWidth || document.documentElement?.clientWidth,
+                    viewportHeight: window.innerHeight || document.documentElement?.clientHeight,
+                    devicePixelRatio: window.devicePixelRatio || 1
+                });
+            } catch (e) {
+                console.warn('读取摄像头能力失败，沿用设备自适应默认分辨率:', e);
+            }
+            state.cameraAdaptiveRequestedWidth = picked?.w || 0;
+            state.cameraAdaptiveRequestedHeight = picked?.h || 0;
+            if (picked && track?.applyConstraints) {
+                try {
+                    await track.applyConstraints({ width: { ideal: picked.w }, height: { ideal: picked.h } });
+                } catch (e) {
+                    // 常见档位不被该设备接受时，保持浏览器/摄像头已经协商出的自适应流。
+                    console.warn('自适应分辨率约束未生效，沿用设备默认:', e);
+                }
+            }
+        } else {
+            // 固定档位：保留 v0.23.2 的行为。没有存量宽度时探测最高能力。
+            let maxW = state.cameraWidth;
+            let maxH = state.cameraHeight;
+            if (!maxW && targetDeviceId) {
+                try {
+                    const probe = await navigator.mediaDevices.getUserMedia({
+                        video: { deviceId: { exact: targetDeviceId } },
+                        audio: false
+                    });
+                    const track = probe.getVideoTracks()[0];
+                    const caps = track.getCapabilities();
+                    probe.getTracks().forEach(t => t.stop());
+                    if (caps.width?.max) maxW = caps.width.max;
+                    if (caps.height?.max) maxH = caps.height.max;
+                } catch (_) {}
+            }
+            let constraints;
+            if (targetDeviceId) {
+                const vc = { deviceId: { exact: targetDeviceId } };
+                if (maxW) vc.width = { ideal: maxW };
+                if (maxH) vc.height = { ideal: maxH };
+                constraints = { video: vc, audio: false };
+            } else if (maxW && maxH) {
+                constraints = {
+                    video: {
+                        width: { ideal: maxW },
+                        height: { ideal: maxH },
+                        facingMode: state.useFrontCamera ? 'user' : 'environment'
+                    },
+                    audio: false
+                };
+            } else {
+                constraints = {
+                    video: { facingMode: state.useFrontCamera ? 'user' : 'environment' },
+                    audio: false
+                };
+            }
+            try {
+                stream = await navigator.mediaDevices.getUserMedia(constraints);
+            } catch (constraintError) {
+                if (constraintError.name === 'OverconstrainedError') {
+                    console.warn('指定摄像头不可用，使用默认摄像头');
+                    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+                } else {
+                    throw constraintError;
+                }
+            }
+            state.cameraAdaptiveRequestedWidth = 0;
+            state.cameraAdaptiveRequestedHeight = 0;
         }
 
         if (targetDeviceId && !state.defaultCameraId) {
@@ -138,6 +179,8 @@ export class CameraManager {
 
         const videoTrack = stream.getVideoTracks()[0];
         const settings = (videoTrack && videoTrack.getSettings) ? videoTrack.getSettings() : {};
+        state.cameraActualWidth = Number(settings.width) || 0;
+        state.cameraActualHeight = Number(settings.height) || 0;
         const label = (videoTrack?.label || '').toLowerCase();
         state.isMirrored = label.includes('front') || label.includes('user') || label.includes('前置') || settings.facingMode === 'user';
 
@@ -167,6 +210,7 @@ export class CameraManager {
         }
 
         console.log('摄像头已打开:', (videoTrack?.label || '未知设备'), '分辨率:', settings.width, 'x', settings.height);
+        try { window.main_update_scene_rotation?.(); } catch (_) {}
     }
 
     /**
@@ -435,13 +479,8 @@ export class CameraManager {
         const baseW = fill2x ? DRAW_CONFIG.canvasW : DRAW_CONFIG.screenW;
         const baseH = fill2x ? DRAW_CONFIG.canvasH : DRAW_CONFIG.screenH;
 
-        // 任意角度旋转：用旋转后的包围盒做等比适配，保证画面完整可见且居中
-        const rotRad = ((((rotation || 0) % 360) + 360) % 360) * Math.PI / 180;
-        const absCos = Math.abs(Math.cos(rotRad));
-        const absSin = Math.abs(Math.sin(rotRad));
-        const bboxW = videoW * absCos + videoH * absSin;
-        const bboxH = videoW * absSin + videoH * absCos;
-        const fitScale = Math.min(baseW / bboxW, baseH / bboxH);
+        // 固定基础摆放：旋转只交给 canvas-rotator 绕中心做，不再按角度重新缩放。
+        const fitScale = Math.min(baseW / videoW, baseH / videoH);
         const drawW = videoW * fitScale;
         const drawH = videoH * fitScale;
         const offsetX = (DRAW_CONFIG.canvasW - drawW) / 2;
@@ -454,7 +493,6 @@ export class CameraManager {
         this._lastVideoStyleCache = { drawW, drawH, offsetX, offsetY, rotation, isMirrored: state.isMirrored, fill2x };
 
         const transforms = [];
-        if (rotation !== 0) transforms.push(`rotate(${rotation}deg)`);
         if (state.isMirrored) transforms.push('scaleX(-1)');
 
         video.style.width = `${drawW}px`;

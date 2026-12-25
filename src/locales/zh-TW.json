@@ -150,6 +150,7 @@
     "restoreDefaults": "恢復預設",
     "defaultCamera": "預設攝影機",
     "cameraResolution": "攝影機解析度",
+    "cameraResolutionAdaptive": "自適應（推薦）",
     "mirror": "畫面鏡像",
     "defaultRotation": "預設旋轉角度",
     "pdfDefaultOpen": "PDF 預設開啟方式",

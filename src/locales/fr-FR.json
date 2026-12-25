@@ -240,7 +240,8 @@
         "pinchZoomV2Hint": "Incremental scaling + midpoint anchor (restart required)",
         "toolbarScale": "Toolbar size",
         "sidebarScale": "Sidebar size",
-        "openFailed": "Impossible d'ouvrir la fenêtre des paramètres, veuillez redémarrer l'application"
+        "openFailed": "Impossible d'ouvrir la fenêtre des paramètres, veuillez redémarrer l'application",
+        "cameraResolutionAdaptive": "Automatique (recommandé)"
     },
     "oobe": {
         "welcome": "Bienvenue sur ViewStage",

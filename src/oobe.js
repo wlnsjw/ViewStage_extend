@@ -3,6 +3,7 @@
  * 纯原生 JS，滑动向导
  */
 import { checkForUpdate, startDownload, onProgress, offProgress } from './modules/update/update.js';
+import { CAMERA_COMMON_RESOLUTIONS, chooseAdaptiveCameraResolution, normalizeCameraResolutionMode } from './modules/camera/camera-resolution.js';
 
 const invoke = window.__TAURI__?.core?.invoke;
 const _t = (key) => window.i18n?.format_translate(key) ?? key;
@@ -21,6 +22,7 @@ const state = {
   cameraDeviceId: '',
   cameraWidth: null,
   cameraHeight: null,
+  cameraResolutionMode: 'adaptive',
   defaultRotation: 0,
   cameraStream: null,
   cameraDevices: [],
@@ -276,8 +278,15 @@ function saveCameraSettings() {
   if (devOpt) state.cameraDeviceId = devOpt.dataset.value;
   const resOpt = $('#cameraResolutionSelect .select-option.selected');
   if (resOpt) {
-    state.cameraWidth = parseInt(resOpt.dataset.width);
-    state.cameraHeight = parseInt(resOpt.dataset.height);
+    state.cameraResolutionMode = normalizeCameraResolutionMode(resOpt.dataset.mode);
+    if (state.cameraResolutionMode === 'adaptive') {
+      // 保留兼容的数值字段，但主程序会按 adaptive 模式忽略它们。
+      state.cameraWidth = state.cameraWidth || 1280;
+      state.cameraHeight = state.cameraHeight || 720;
+    } else {
+      state.cameraWidth = parseInt(resOpt.dataset.width);
+      state.cameraHeight = parseInt(resOpt.dataset.height);
+    }
   }
   const rotOpt = $('#defaultRotationSelect .select-option.selected');
   if (rotOpt) state.defaultRotation = parseInt(rotOpt.dataset.value);
@@ -931,16 +940,7 @@ async function initResolutionSelect(stream) {
   const selected = document.getElementById('cameraResolutionSelected');
   if (!options || !selected) return;
 
-  const common = [
-    { w: 640, h: 480, label: '640×480 (VGA)' },
-    { w: 800, h: 600, label: '800×600 (SVGA)' },
-    { w: 1280, h: 720, label: '1280×720 (720p)' },
-    { w: 1280, h: 960, label: '1280×960' },
-    { w: 1600, h: 1200, label: '1600×1200' },
-    { w: 1920, h: 1080, label: '1920×1080 (1080p)' },
-    { w: 2560, h: 1440, label: '2560×1440 (2K)' },
-    { w: 3840, h: 2160, label: '3840×2160 (4K)' },
-  ];
+  const common = CAMERA_COMMON_RESOLUTIONS.map(r => ({ ...r, label: r.label.replace(/ x /g, '×') }));
 
   const track = stream.getVideoTracks()[0];
   const caps = track?.getCapabilities();
@@ -952,13 +952,17 @@ async function initResolutionSelect(stream) {
   if (!hasMax) filtered.push({ w: maxW, h: maxH, label: `${maxW}×${maxH} (${_t('oobe.max')})` });
   filtered.sort((a, b) => (b.w * b.h) - (a.w * a.h));
 
-  const def = filtered[0];
-  const defIdx = 0;
-
   options.innerHTML = '';
-  filtered.forEach((r, i) => {
+  const adaptive = document.createElement('div');
+  adaptive.className = 'select-option selected';
+  adaptive.dataset.mode = 'adaptive';
+  adaptive.dataset.value = 'adaptive';
+  adaptive.textContent = _t('settings.cameraResolutionAdaptive') || '自适应（推荐）';
+  options.appendChild(adaptive);
+  filtered.forEach((r) => {
     const opt = document.createElement('div');
-    opt.className = 'select-option' + (i === defIdx ? ' selected' : '');
+    opt.className = 'select-option';
+    opt.dataset.mode = 'fixed';
     opt.dataset.width = r.w;
     opt.dataset.height = r.h;
     opt.dataset.value = `${r.w}×${r.h}`;
@@ -966,7 +970,7 @@ async function initResolutionSelect(stream) {
     options.appendChild(opt);
   });
 
-  selected.textContent = def.label;
+  selected.textContent = adaptive.textContent;
 }
 
 // ==================== Custom Selects ====================
@@ -1120,11 +1124,23 @@ function initDefaultRotationSelect() {
 function applyCameraResolution() {
   const resOpt = $('#cameraResolutionSelect .select-option.selected');
   if (!resOpt || !state.cameraStream) return;
-  const w = parseInt(resOpt.dataset.width);
-  const h = parseInt(resOpt.dataset.height);
   const track = state.cameraStream.getVideoTracks()[0];
   if (track) {
-    track.applyConstraints({ width: { ideal: w }, height: { ideal: h } }).catch(() => {});
+    if (normalizeCameraResolutionMode(resOpt.dataset.mode) === 'adaptive') {
+      const caps = track.getCapabilities?.() || {};
+      const picked = chooseAdaptiveCameraResolution({
+        maxWidth: caps.width?.max || track.getSettings?.().width,
+        maxHeight: caps.height?.max || track.getSettings?.().height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        devicePixelRatio: window.devicePixelRatio || 1
+      });
+      if (picked) track.applyConstraints({ width: { ideal: picked.w }, height: { ideal: picked.h } }).catch(() => {});
+    } else {
+      const w = parseInt(resOpt.dataset.width);
+      const h = parseInt(resOpt.dataset.height);
+      track.applyConstraints({ width: { ideal: w }, height: { ideal: h } }).catch(() => {});
+    }
   }
 }
 
@@ -1201,6 +1217,7 @@ function mergeSettings() {
     defaultCamera: state.cameraDeviceId,
     cameraWidth: state.cameraWidth,
     cameraHeight: state.cameraHeight,
+    cameraResolutionMode: state.cameraResolutionMode,
     penColors: PEN_COLORS,
     oobeCompleted: true,
   };

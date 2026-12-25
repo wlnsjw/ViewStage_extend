@@ -600,8 +600,6 @@ class BlackboardManager {
 
         this._switch_toolbar(true);
         this._sync_hide_text();
-        window.main_sync_rotation_lock_ui?.();
-
         if (window.main_update_mode) {
             await window.main_update_mode('comment');
         }
@@ -768,17 +766,8 @@ class BlackboardManager {
                 return;
             }
 
-            const action = touch_pointer_down_action(
-                this.draw_mode,
-                window.state?.rotationScaleLocked === true,
-                input.activeCount
-            );
-            if (action === 'gesture') {
-                // 解锁：第二指落下即丢弃试笔/圈选，让 PinchZoomSource 优先接管。
-                this.drawing_engine.discard_active_lanes();
-                this._cancel_region_erase();
-                return;
-            }
+            // 永久固定策略：批注/橡皮各指独立，圈选只跟随首指，绝不让位给二指手势。
+            const action = touch_pointer_down_action(this.draw_mode, input.activeCount);
             if (action === 'ignore' || action === 'none') return;
 
             if (action === 'region') {
@@ -883,7 +872,7 @@ class BlackboardManager {
         // ====== 两指捏合缩放 ======
         const bbUseV2 = window.DRAW_CONFIG?.pinchZoomV2 === true;
         const bbPinchOptions = {
-            canStart: () => this.is_open && touch_pinch_allowed(this.draw_mode, window.state?.rotationScaleLocked === true)
+            canStart: () => this.is_open && touch_pinch_allowed(this.draw_mode)
         };
         const pinch = bbUseV2 ? new PinchZoomSourceV2(input, bbPinchOptions) : new PinchZoomSource(input, bbPinchOptions);
         this._pinch_source = pinch;
@@ -902,7 +891,7 @@ class BlackboardManager {
             const s = this.bb_state;
             s.cached_inv_scale = 1 / this._fetch_safe_scale();
 
-            // 解锁手势已优先；丢弃任何尚未提交的多指试笔及其预览。
+            // 兜底清理任何遗留的未提交试笔及预览（正常固定策略只允许移动模式进入）。
             this.drawing_engine.discard_active_lanes();
 
             s.is_dragging = false;
@@ -1188,16 +1177,6 @@ class BlackboardManager {
         this._sync_bb_transform_smooth(s.canvas_x, s.canvas_y, s.scale, 180);
     }
 
-    _toggle_rotation_scale_lock() {
-        if (window.main_toggle_rotation_scale_lock) {
-            return window.main_toggle_rotation_scale_lock();
-        }
-        if (window.state) window.state.rotationScaleLocked = !window.state.rotationScaleLocked;
-        else this._rotation_scale_locked = !this._rotation_scale_locked;
-        window.main_sync_rotation_lock_ui?.();
-        return window.state ? window.state.rotationScaleLocked : this._rotation_scale_locked;
-    }
-
     setup_toolbar_events() {
         const dom = window.dom;
 
@@ -1245,7 +1224,6 @@ class BlackboardManager {
         }
         document.getElementById('bbZoomIn')?.addEventListener('click', () => this._zoom_by(1.2));
         document.getElementById('bbZoomOut')?.addEventListener('click', () => this._zoom_by(1 / 1.2));
-        document.getElementById('bbBtnRotateLock')?.addEventListener('click', () => this._toggle_rotation_scale_lock());
         
         // 翻页
         const prev_btn = document.getElementById('bbPagePrev');

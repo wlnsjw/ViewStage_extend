@@ -240,7 +240,8 @@
         "pinchZoomV2Hint": "Incremental scaling + midpoint anchor (restart required)",
         "toolbarScale": "Toolbar size",
         "sidebarScale": "Sidebar size",
-        "openFailed": "설정 창을 열 수 없습니다. 앱을 다시 시작해 주세요"
+        "openFailed": "설정 창을 열 수 없습니다. 앱을 다시 시작해 주세요",
+        "cameraResolutionAdaptive": "자동 (권장)"
     },
     "oobe": {
         "welcome": "ViewStage에 오신 것을 환영합니다",

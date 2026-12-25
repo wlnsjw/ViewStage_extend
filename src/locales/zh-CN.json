@@ -150,6 +150,7 @@
     "restoreDefaults": "恢复默认",
     "defaultCamera": "默认摄像头",
     "cameraResolution": "摄像头分辨率",
+    "cameraResolutionAdaptive": "自适应（推荐）",
     "mirror": "画面镜像",
     "defaultRotation": "默认旋转角度",
     "pdfDefaultOpen": "PDF 默认打开方式",

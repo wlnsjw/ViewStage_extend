@@ -100,11 +100,17 @@ export class PalmEraserSession {
         this.isErasing = true;
         this.palmEraserSize = eraserWidth || h.defaultEraserSize || 60;
 
-        const rect = h.getCanvasRect();
         const scale = h.getScale();
         const inv = 1 / Math.max(0.001, scale);
-        this.lastX = (clientX - rect.left) * inv;
-        this.lastY = (clientY - rect.top) * inv;
+        if (typeof h.toCanvas === 'function') {
+            const p = h.toCanvas(clientX, clientY);
+            this.lastX = p.x;
+            this.lastY = p.y;
+        } else {
+            const rect = h.getCanvasRect();
+            this.lastX = (clientX - rect.left) * inv;
+            this.lastY = (clientY - rect.top) * inv;
+        }
 
         const baseSize = this.palmEraserSize * inv;
         const stroke = {
@@ -131,10 +137,17 @@ export class PalmEraserSession {
     update(clientX, clientY) {
         if (!this.isErasing) return;
         const h = this.host;
-        const rect = h.getCanvasRect();
         const inv = 1 / Math.max(0.001, h.getScale());
-        const x = (clientX - rect.left) * inv;
-        const y = (clientY - rect.top) * inv;
+        let x, y;
+        if (typeof h.toCanvas === 'function') {
+            const p = h.toCanvas(clientX, clientY);
+            x = p.x;
+            y = p.y;
+        } else {
+            const rect = h.getCanvasRect();
+            x = (clientX - rect.left) * inv;
+            y = (clientY - rect.top) * inv;
+        }
         const dx = x - this.lastX;
         const dy = y - this.lastY;
 

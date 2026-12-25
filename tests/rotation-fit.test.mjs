@@ -1,26 +1,17 @@
-// 旋转适配数学的一次性校验（不依赖 DOM，复制 main_calc_image_fit 的公式做一致性检查）
-function normalize(deg) {
-    const n = ((Number(deg) || 0) % 360 + 360) % 360;
-    return Math.round(n * 10) / 10;
-}
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+    normalizeStageRotation,
+    calcStageImageFit,
+    rotateStagePoint,
+    unrotateStagePoint,
+    clientToStageCanvas,
+    stageOverlayMatrix,
+    rotatedRectBounds
+} from '../src/modules/canvas/stage-geometry.js';
 
-function fit(imgW, imgH, rotationDeg, baseW, baseH, canvasW, canvasH) {
-    const rotRad = normalize(rotationDeg) * Math.PI / 180;
-    const absCos = Math.abs(Math.cos(rotRad));
-    const absSin = Math.abs(Math.sin(rotRad));
-    const bboxW = imgW * absCos + imgH * absSin;
-    const bboxH = imgW * absSin + imgH * absCos;
-    const fitScale = Math.min(baseW / bboxW, baseH / bboxH);
-    const drawW = imgW * fitScale;
-    const drawH = imgH * fitScale;
-    return {
-        drawW, drawH,
-        drawX: (canvasW - drawW) / 2,
-        drawY: (canvasH - drawH) / 2,
-        bboxW: drawW * absCos + drawH * absSin,
-        bboxH: drawW * absSin + drawH * absCos
-    };
-}
+const EPS = 1e-7;
+const near = (a, b, eps = EPS) => Math.abs(a - b) < eps;
 
 function legacyFit(imgW, imgH, baseW, baseH, canvasW, canvasH) {
     const imgRatio = imgW / imgH;
@@ -36,65 +27,82 @@ function legacyFit(imgW, imgH, baseW, baseH, canvasW, canvasH) {
     return { drawW, drawH, drawX: (canvasW - drawW) / 2, drawY: (canvasH - drawH) / 2 };
 }
 
-let pass = 0, fail = 0;
-function check(name, cond, extra) {
-    if (cond) { pass++; }
-    else { fail++; console.error('FAIL:', name, extra === undefined ? '' : extra); }
-}
-
-const EPS = 1e-6;
-const canvasW = 3840, canvasH = 2160;
-const baseW = 1920, baseH = 1080;
-
-// 1) 0° 必须与旧算法完全一致
-const cases = [[1920, 1080], [1080, 1920], [800, 600], [4000, 300], [300, 4000], [1000, 1000]];
-for (const [w, h] of cases) {
-    const a = fit(w, h, 0, baseW, baseH, canvasW, canvasH);
-    const b = legacyFit(w, h, baseW, baseH, canvasW, canvasH);
-    check(`0deg matches legacy ${w}x${h}`,
-        Math.abs(a.drawW - b.drawW) < EPS && Math.abs(a.drawH - b.drawH) < EPS &&
-        Math.abs(a.drawX - b.drawX) < EPS && Math.abs(a.drawY - b.drawY) < EPS,
-        JSON.stringify({ a, b }));
-}
-
-// 2) 任意角度：旋转后的包围盒必须完整落在基线区域 (baseW x baseH) 内
-for (let deg = 0; deg < 360; deg += 7.5) {
-    for (const [w, h] of cases) {
-        const f = fit(w, h, deg, baseW, baseH, canvasW, canvasH);
-        check(`bbox fits ${deg}deg ${w}x${h}`,
-            f.bboxW <= baseW + 1e-6 && f.bboxH <= baseH + 1e-6,
-            JSON.stringify(f));
-        // 中心必须还是画布中心
-        check(`centered ${deg}deg ${w}x${h}`,
-            Math.abs(f.drawX + f.drawW / 2 - canvasW / 2) < EPS &&
-            Math.abs(f.drawY + f.drawH / 2 - canvasH / 2) < EPS);
-        // 旋转后的元素框必须在 2 倍画布内
-        const halfW = (f.drawW * Math.abs(Math.cos(deg * Math.PI / 180)) + f.drawH * Math.abs(Math.sin(deg * Math.PI / 180))) / 2;
-        const halfH = (f.drawW * Math.abs(Math.sin(deg * Math.PI / 180)) + f.drawH * Math.abs(Math.cos(deg * Math.PI / 180))) / 2;
-        check(`inside canvas ${deg}deg ${w}x${h}`,
-            canvasW / 2 - halfW >= -1e-6 && canvasW / 2 + halfW <= canvasW + 1e-6 &&
-            canvasH / 2 - halfH >= -1e-6 && canvasH / 2 + halfH <= canvasH + 1e-6);
+test('固定基础摆放与旧 0° contain 完全一致，且不同角度不会改变尺寸', () => {
+    const canvasW = 3840, canvasH = 2160, baseW = 1920, baseH = 1080;
+    for (const [w, h] of [[1920, 1080], [1080, 1920], [800, 600], [4000, 300], [300, 4000], [1000, 1000]]) {
+        const a = calcStageImageFit(w, h, baseW, baseH, canvasW, canvasH);
+        const b = legacyFit(w, h, baseW, baseH, canvasW, canvasH);
+        assert.ok(near(a.drawW, b.drawW) && near(a.drawH, b.drawH), `${w}x${h} size`);
+        assert.ok(near(a.drawX, b.drawX) && near(a.drawY, b.drawY), `${w}x${h} position`);
+        assert.ok(near(a.bboxW, a.drawW) && near(a.bboxH, a.drawH), '基础包围盒不随角度变化');
+        // 同一个基础框绕中心旋转任意角度，其世界轴对齐包围盒尺寸会变，但自身宽高不变。
+        for (let deg = 0; deg < 360; deg += 15) {
+            const bbox = rotatedRectBounds(a.drawX, a.drawY, a.drawW, a.drawH, canvasW / 2, canvasH / 2, deg);
+            const rad = deg * Math.PI / 180;
+            assert.ok(near(bbox.width, a.drawW * Math.abs(Math.cos(rad)) + a.drawH * Math.abs(Math.sin(rad))));
+            assert.ok(near(bbox.height, a.drawW * Math.abs(Math.sin(rad)) + a.drawH * Math.abs(Math.cos(rad))));
+        }
     }
-}
+});
 
-// 3) 90° 时宽高互换关系
-{
-    const w = 1920, h = 1080;
-    const f = fit(w, h, 90, baseW, baseH, canvasW, canvasH);
-    check('90deg swaps', Math.abs(f.bboxW - f.drawH) < EPS && Math.abs(f.bboxH - f.drawW) < EPS, JSON.stringify(f));
-}
-// 4) 180° 与 0° 尺寸相同，但角度规范化后为 180
-{
-    const w = 1920, h = 1080;
-    const f0 = fit(w, h, 0, baseW, baseH, canvasW, canvasH);
-    const f180 = fit(w, h, 180, baseW, baseH, canvasW, canvasH);
-    check('180deg same box', Math.abs(f0.drawW - f180.drawW) < EPS && Math.abs(f0.drawH - f180.drawH) < EPS);
-}
-// 5) 角度规范化
-check('normalize -90 -> 270', normalize(-90) === 270, normalize(-90));
-check('normalize 450 -> 90', normalize(450) === 90, normalize(450));
-check('normalize 360 -> 0', normalize(360) === 0, normalize(360));
-check('normalize 15.04 -> 15', normalize(15.04) === 15, normalize(15.04));
+test('旋转/逆旋转互为逆变换，中心不移动，距离保持', () => {
+    const cx = 1920, cy = 1080;
+    for (let deg = -720; deg <= 720; deg += 17.5) {
+        for (const [x, y] of [[0, 0], [cx, cy], [cx + 500, cy], [cx, cy - 250], [cx + 123.4, cy + 567.8]]) {
+            const p = rotateStagePoint(x, y, cx, cy, deg);
+            const q = unrotateStagePoint(p.x, p.y, cx, cy, deg);
+            assert.ok(near(q.x, x) && near(q.y, y), `roundtrip ${deg} ${x},${y}`);
+            assert.ok(near(Math.hypot(p.x - cx, p.y - cy), Math.hypot(x - cx, y - cy)), 'distance');
+        }
+    }
+    // 屏幕 y 向下时正角为顺时针：(cx+100,cy) → (cx,cy+100)。
+    const p = rotateStagePoint(cx + 100, cy, cx, cy, 90);
+    assert.ok(near(p.x, cx) && near(p.y, cy + 100));
+});
 
-console.log(`pass=${pass} fail=${fail}`);
-if (fail > 0) process.exit(1);
+test('屏幕→基准输入坐标是显示变换的精确逆：旋转任意角度落笔仍在指向处', () => {
+    const cw = 3840, ch = 2160, cx = cw / 2, cy = ch / 2;
+    const left = 12, top = 34;
+    for (const deg of [0, 13.5, 45, 90, 127, 180, 270, 359.9]) {
+        for (const view of [{ scale: 1, canvasX: 0, canvasY: 0 }, { scale: 1.35, canvasX: -210, canvasY: -77 }, { scale: 0.5, canvasX: 480, canvasY: 270 }]) {
+            for (const [x, y] of [[cx, cy], [cx + 250, cy - 70], [cx - 300, cy + 111]]) {
+                const r = rotateStagePoint(x, y, cx, cy, deg);
+                const screenX = left + view.canvasX + r.x * view.scale;
+                const screenY = top + view.canvasY + r.y * view.scale;
+                const back = clientToStageCanvas(screenX, screenY, left, top, view, cx, cy, deg);
+                assert.ok(near(back.x, x, 1e-6) && near(back.y, y, 1e-6), `input inverse ${deg} ${view.scale}`);
+            }
+        }
+    }
+});
+
+test('实时 overlay 矩阵与 canvasRotator 的刚体变换逐点一致', () => {
+    const cw = 3840, ch = 2160, cx = cw / 2, cy = ch / 2;
+    for (const deg of [0, 13.5, 45, 90, 127, 180, 270, 359.9]) {
+        for (const view of [{ scale: 1, canvasX: 0, canvasY: 0 }, { scale: 1.35, canvasX: -210, canvasY: -77 }, { scale: 0.5, canvasX: 480, canvasY: 270 }]) {
+            for (const dpr of [1, 1.25, 2]) {
+                const m = stageOverlayMatrix(view, cx, cy, deg, dpr);
+                if (deg === 0) {
+                    assert.ok(near(m[0], view.scale * dpr) && near(m[1], 0) && near(m[2], 0) && near(m[3], view.scale * dpr));
+                    assert.ok(near(m[4], view.canvasX * dpr) && near(m[5], view.canvasY * dpr));
+                }
+                for (const [x, y] of [[0, 0], [cx, cy], [cx + 250, cy - 70], [cx - 300, cy + 111]]) {
+                    const r = rotateStagePoint(x, y, cx, cy, deg);
+                    const ex = (view.canvasX + r.x * view.scale) * dpr;
+                    const ey = (view.canvasY + r.y * view.scale) * dpr;
+                    const ax = m[0] * x + m[2] * y + m[4];
+                    const ay = m[1] * x + m[3] * y + m[5];
+                    assert.ok(near(ax, ex, 1e-6) && near(ay, ey, 1e-6), `matrix ${deg} ${view.scale} ${dpr}`);
+                }
+            }
+        }
+    }
+});
+
+test('角度规范化保持 [0,360) 一位小数', () => {
+    assert.equal(normalizeStageRotation(-90), 270);
+    assert.equal(normalizeStageRotation(450), 90);
+    assert.equal(normalizeStageRotation(360), 0);
+    assert.equal(normalizeStageRotation(15.04), 15);
+    assert.equal(normalizeStageRotation(Number.NaN), 0);
+});

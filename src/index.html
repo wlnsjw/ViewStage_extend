@@ -60,8 +60,10 @@
         <div class="main-function">
             <div class="canvas-container" id="canvasContainer">
                 <div class="canvas-wrapper" id="canvasWrapper">
-                    <img id="imageElement" class="image-element" alt="">
-                    <video id="cameraVideo" class="camera-video" autoplay playsinline muted></video>
+                    <div class="canvas-rotator" id="canvasRotator">
+                        <img id="imageElement" class="image-element" alt="">
+                        <video id="cameraVideo" class="camera-video" autoplay playsinline muted></video>
+                    </div>
                 </div>
                 <div class="eraser-hint" id="eraserHint"></div>
                 <div class="palm-eraser-hint" id="palmEraserHint"></div>
@@ -130,13 +132,13 @@
                             <img data-icon="pen" width="16" height="16" alt="批注">
                             <span data-i18n="toolbar.comment">批注</span>
                         </button>
-                        <button class="toolbar-btn function-btn" data-bb-mode="eraser" id="bbBtnEraser">
-                            <img data-icon="eraser" width="16" height="16" alt="橡皮">
-                            <span data-i18n="toolbar.eraser">橡皮</span>
-                        </button>
                         <button class="toolbar-btn function-btn" data-bb-mode="region" id="bbBtnRegionErase">
                             <img data-icon="eraser-region" width="16" height="16" alt="圈选擦除">
                             <span data-i18n="toolbar.regionErase">圈选擦除</span>
+                        </button>
+                        <button class="toolbar-btn function-btn" data-bb-mode="eraser" id="bbBtnEraser">
+                            <img data-icon="eraser" width="16" height="16" alt="橡皮">
+                            <span data-i18n="toolbar.eraser">橡皮</span>
                         </button>
                         <button class="toolbar-btn" id="bbUndo">
                             <img data-icon="undo" width="16" height="16" alt="撤销">
@@ -153,10 +155,6 @@
                         <button class="toolbar-btn" id="bbZoomIn" title="放大黑板">
                             <img data-icon="zoom-in" width="16" height="16" alt="放大">
                             <span>放大</span>
-                        </button>
-                        <button class="toolbar-btn" id="bbBtnRotateLock" aria-pressed="true" title="多指批注锁（默认开启，仅本次运行有效）">
-                            <img data-icon="lock" width="16" height="16" alt="旋转缩放锁定">
-                            <span>锁定</span>
                         </button>
                         <div class="toolbar-separator"></div>
                         <button class="toolbar-btn" id="bbPagePrev" disabled>
@@ -249,13 +247,13 @@
                         <img data-icon="pen" width="16" height="16" alt="批注">
                         <span data-i18n="toolbar.comment">批注</span>
                     </button>
-                    <button class="toolbar-btn function-btn" id="btnEraser" data-mode="eraser">
-                        <img data-icon="eraser" width="16" height="16" alt="橡皮">
-                        <span data-i18n="toolbar.eraser">橡皮</span>
-                    </button>
                     <button class="toolbar-btn function-btn" id="btnRegionErase" data-mode="region">
                         <img data-icon="eraser-region" width="16" height="16" alt="圈选擦除">
                         <span data-i18n="toolbar.regionErase">圈选擦除</span>
+                    </button>
+                    <button class="toolbar-btn function-btn" id="btnEraser" data-mode="eraser">
+                        <img data-icon="eraser" width="16" height="16" alt="橡皮">
+                        <span data-i18n="toolbar.eraser">橡皮</span>
                     </button>
                     <button class="toolbar-btn function-btn" id="btnUndo">
                         <img data-icon="undo" width="16" height="16" alt="撤销">
@@ -265,17 +263,13 @@
                         <img data-icon="arrow-repeat" width="16" height="16" alt="恢复">
                         <span data-i18n="toolbar.redo">恢复</span>
                     </button>
-                    <button class="toolbar-btn function-btn" id="btnZoomOut" title="缩小（滚轮/二指缩放不受锁定影响）">
+                    <button class="toolbar-btn function-btn" id="btnZoomOut" title="缩小">
                         <img data-icon="zoom-out" width="16" height="16" alt="缩小">
                         <span>缩小</span>
                     </button>
                     <button class="toolbar-btn function-btn" id="btnZoomIn" title="放大">
                         <img data-icon="zoom-in" width="16" height="16" alt="放大">
                         <span>放大</span>
-                    </button>
-                    <button class="toolbar-btn function-btn" id="btnRotateLock" aria-pressed="true" title="多指批注锁（默认开启，仅本次运行有效）">
-                        <img data-icon="lock" width="16" height="16" alt="旋转缩放锁定">
-                        <span>锁定</span>
                     </button>
                     
                     <button class="toolbar-btn function-btn" id="btnBlackboard">

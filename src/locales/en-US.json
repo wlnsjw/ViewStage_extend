@@ -150,6 +150,7 @@
     "restoreDefaults": "Restore Defaults",
     "defaultCamera": "Camera",
     "cameraResolution": "Resolution",
+    "cameraResolutionAdaptive": "Auto (Recommended)",
     "mirror": "Mirror",
     "defaultRotation": "Default Rotation",
     "pdfDefaultOpen": "Default PDF Open",

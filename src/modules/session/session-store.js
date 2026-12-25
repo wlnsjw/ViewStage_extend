@@ -14,6 +14,7 @@
  * Image / blob 在内存，其余只保留小型缩略图并由调用方释放 full。
  */
 import { renderStrokesToContext, getPenEffectMode } from '../canvas/stroke-renderer.js';
+import { calcStageImageFit, normalizeStageRotation, migrateLegacyStrokes } from '../canvas/stage-geometry.js';
 
 function pad(n, width) { return String(n).padStart(width, '0'); }
 
@@ -77,6 +78,8 @@ export function createSessionStore() {
                         if (parsed && Array.isArray(parsed.images)) this._manifest = parsed;
                     } catch (_) { /* 第一次保存时创建 */ }
                     this._manifest.version = 1;
+                    if (!Array.isArray(this._manifest.images)) this._manifest.images = [];
+                    if (!Array.isArray(this._manifest.deletedImages)) this._manifest.deletedImages = [];
                     this._manifest.sessionId = info.id;
                     this._manifest.createdAt ||= info.createdAt || new Date().toISOString();
                     this.ready = true;
@@ -120,21 +123,71 @@ export function createSessionStore() {
             return `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
         },
 
+        manifestItem(entry) {
+            return {
+                id: entry.dbId,
+                name: entry.name || '',
+                width: entry.width || 0,
+                height: entry.height || 0,
+                rotation: Number(entry.rotation) || 0,
+                captureFilter: entry.captureFilter || null,
+                currentVersion: entry._dbVersion,
+                versionCount: entry._dbVersionCount || 1,
+                updatedAt: entry._dbUpdatedAt || null
+            };
+        },
+
         async writeManifest(entries) {
             if (!this.ready) return;
             this._manifest.updatedAt = new Date().toISOString();
-            this._manifest.images = entries.filter(e => e && e.dbId && e._dbVersion).map(e => ({
-                id: e.dbId,
-                name: e.name || '',
-                width: e.width || 0,
-                height: e.height || 0,
-                rotation: Number(e.rotation) || 0,
-                captureFilter: e.captureFilter || null,
-                currentVersion: e._dbVersion,
-                versionCount: e._dbVersionCount || 1,
-                updatedAt: e._dbUpdatedAt || null
-            }));
+            if (!Array.isArray(this._manifest.deletedImages)) this._manifest.deletedImages = [];
+            this._manifest.images = entries.filter(e => e && e.dbId && e._dbVersion).map(e => this.manifestItem(e));
             await this.writeText(this.path('manifest.json'), JSON.stringify(this._manifest, null, 2));
+        },
+
+        /**
+         * 删除前归档：保留图片目录与当前全部版本，把当前版本登记到 manifest.deletedImages。
+         * 不物理删除任何文件，加载数据库时可把归档项恢复为本次运行的新副本。
+         * options.entries 是删除后的当前相册（不含被归档条目）。
+         */
+        async archiveEntry(entry, options = {}) {
+            if (!this.ready) throw new Error('会话数据库尚未就绪');
+            if (!entry?.dbId || !entry._dbVersion) throw new Error('待删除照片尚未写入数据库');
+            const now = new Date().toISOString();
+            const item = this.manifestItem(entry);
+            item.deletedAt = now;
+            item.deletedFromName = entry.name || '';
+            const previous = Array.isArray(this._manifest.deletedImages) ? this._manifest.deletedImages : [];
+            const oldList = previous.slice();
+            this._manifest.deletedImages = [item, ...previous.filter(x => x && x.id !== item.id)];
+            try {
+                await this.writeText(
+                    this.path('images', entry.dbId, 'deleted.json'),
+                    JSON.stringify({ deletedAt: now, archivedVersion: entry._dbVersion, item }, null, 2)
+                );
+                await this.writeManifest(Array.isArray(options.entries) ? options.entries : []);
+                return item;
+            } catch (e) {
+                this._manifest.deletedImages = oldList;
+                throw e;
+            }
+        },
+
+        /** 本次运行里已删除归档的项目，供“加载数据库”立即找回（无需等重启）。 */
+        async listCurrentArchivedSession() {
+            if (!this.ready || !this.info) return null;
+            const archived = Array.isArray(this._manifest.deletedImages) ? this._manifest.deletedImages : [];
+            if (!archived.length) return null;
+            return {
+                id: this.info.id,
+                dir: this.dir,
+                createdAt: this.info.createdAt || this.info.id,
+                updatedAt: this._manifest.updatedAt || null,
+                imageCount: Array.isArray(this._manifest.images) ? this._manifest.images.length : 0,
+                archivedCount: archived.length,
+                manifest: JSON.parse(JSON.stringify(this._manifest)),
+                isCurrentArchivedOnly: true
+            };
         },
 
         async writeSettingsSnapshot(persistedSettings, sessionState) {
@@ -189,6 +242,7 @@ export function createSessionStore() {
             const drawH = geometry.drawH || img.naturalHeight;
             const drawX = geometry.drawX ?? (W - drawW) / 2;
             const drawY = geometry.drawY ?? (H - drawH) / 2;
+            const rot = normalizeStageRotation(rotation);
 
             // 批注层（透明底）
             const layer = document.createElement('canvas');
@@ -208,12 +262,15 @@ export function createSessionStore() {
             ctx.fillStyle = '#3a3a3a';
             ctx.fillRect(0, 0, W, H);
             ctx.save();
+            // 图片与批注共用画布中心、同一个刚体旋转；批注不再停在未旋转层。
+            ctx.translate(W / 2, H / 2);
+            if (rot) ctx.rotate(rot * Math.PI / 180);
+            ctx.translate(-W / 2, -H / 2);
             if (captureFilter) ctx.filter = captureFilter;
-            ctx.translate(drawX + drawW / 2, drawY + drawH / 2);
-            if (rotation) ctx.rotate(rotation * Math.PI / 180);
-            ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
-            ctx.restore();
+            ctx.drawImage(img, drawX, drawY, drawW, drawH);
+            ctx.filter = 'none';
             ctx.drawImage(layer, 0, 0);
+            ctx.restore();
             return await canvasToPngBytes(out);
         },
 
@@ -273,7 +330,10 @@ export function createSessionStore() {
                 };
                 const annotations = {
                     format: 'viewstage-annotations',
-                    formatVersion: 1,
+                    // v2：strokes 永久保存在未旋转的基准坐标中；显示/导出时批注
+                    // 与图片共用画布中心旋转。v1 的旧数据在 loadSessionImage 迁移。
+                    formatVersion: 2,
+                    annotationSpace: 'stage-canonical-v1',
                     sessionId: this.info?.id || '',
                     imageId: entry.dbId,
                     version,
@@ -375,6 +435,7 @@ export function createSessionStore() {
                     createdAt: manifest?.createdAt || name,
                     updatedAt: manifest?.updatedAt || null,
                     imageCount: manifest?.images?.length || 0,
+                    archivedCount: Array.isArray(manifest?.deletedImages) ? manifest.deletedImages.length : 0,
                     manifest
                 });
             }
@@ -396,19 +457,45 @@ export function createSessionStore() {
             const url = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
             let thumb = null;
             try { thumb = await this.makeThumbnail(url); } catch (_) {}
+            const width = ann.width || item.width || 0;
+            const height = ann.height || item.height || 0;
+            const rotation = normalizeStageRotation(ann.rotation ?? item.rotation ?? 0);
+            const cfg = window.DRAW_CONFIG || {};
+            const newCanvasW = Math.max(1, Number(cfg.canvasW) || Number(ann.canvasW) || width || 1);
+            const newCanvasH = Math.max(1, Number(cfg.canvasH) || Number(ann.canvasH) || height || 1);
+            const baseW = Math.max(1, Number(cfg.canvasFill2x ? cfg.canvasW : cfg.screenW) || newCanvasW / 2);
+            const baseH = Math.max(1, Number(cfg.canvasFill2x ? cfg.canvasH : cfg.screenH) || newCanvasH / 2);
+            const fit = calcStageImageFit(width || 1, height || 1, baseW, baseH, newCanvasW, newCanvasH);
+            let strokes = Array.isArray(ann.strokes) ? ann.strokes : [];
+            const isCanonical = ann.annotationSpace === 'stage-canonical-v1' || Number(ann.formatVersion) >= 2;
+            if (!isCanonical && strokes.length) {
+                // v1 及更早：旋转时图片按外接框缩小、批注不转。迁移到现在统一的
+                // 未旋转基准坐标系（批注以后随图片一起旋转、不再缩放）。
+                strokes = migrateLegacyStrokes(strokes, {
+                    oldCanvasW: Number(ann.canvasW),
+                    oldCanvasH: Number(ann.canvasH),
+                    oldDrawW: Number(ann.drawW),
+                    oldDrawH: Number(ann.drawH),
+                    newCanvasW,
+                    newCanvasH,
+                    newDrawW: fit.drawW,
+                    newDrawH: fit.drawH,
+                    oldRotation: rotation
+                });
+            }
             return {
                 full: url,
                 thumbnail: thumb || SESSION_PLACEHOLDER,
                 name: ann.name || item.name || '图片',
-                width: ann.width || item.width || 0,
-                height: ann.height || item.height || 0,
+                width,
+                height,
                 sourceId: null,
-                rotation: ann.rotation ?? item.rotation ?? 0,
+                rotation,
                 captureFilter: ann.captureFilter ?? item.captureFilter ?? null,
                 dbId: this.createImageId(),
                 _dbVersion: null,
                 _dbVersionCount: 0,
-                _restoreStrokes: Array.isArray(ann.strokes) ? ann.strokes : [],
+                _restoreStrokes: strokes,
                 _restoreView: ann.viewState || null,
                 _loadedFromSession: sessionDir,
                 _loadedFromVersion: v

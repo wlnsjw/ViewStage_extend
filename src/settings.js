@@ -9,6 +9,7 @@
  */
 
 import { checkForUpdate, startDownload, installDownload, onProgress, offProgress } from './modules/update/update.js';
+import { CAMERA_COMMON_RESOLUTIONS, normalizeCameraResolutionMode } from './modules/camera/camera-resolution.js';
 
 document.addEventListener('DOMContentLoaded', async () => {
     await i18n.init_start();
@@ -255,7 +256,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                     const selectedCameraOption = cameraOptionsContainer.querySelector('.select-option.selected');
                     const selectedCameraId = selectedCameraOption ? selectedCameraOption.dataset.value : null;
                     try {
-                        await settings_update_camera_resolution_options(selectedCameraId, settings.cameraWidth, settings.cameraHeight);
+                        await settings_update_camera_resolution_options(selectedCameraId, settings.cameraWidth, settings.cameraHeight, settings.cameraResolutionMode);
                     } catch (e) {
                         console.error('初始化分辨率选择失败:', e);
                     }
@@ -696,16 +697,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     async function settings_fetch_supported_resolutions(deviceId) {
-        const commonResolutions = [
-            { w: 640, h: 480, label: '640 x 480 (VGA)', aspectRatio: '4:3' },
-            { w: 800, h: 600, label: '800 x 600 (SVGA)', aspectRatio: '4:3' },
-            { w: 1280, h: 720, label: '1280 x 720 (720p)', aspectRatio: '16:9' },
-            { w: 1280, h: 960, label: '1280 x 960', aspectRatio: '4:3' },
-            { w: 1600, h: 1200, label: '1600 x 1200', aspectRatio: '4:3' },
-            { w: 1920, h: 1080, label: '1920 x 1080 (1080p)', aspectRatio: '16:9' },
-            { w: 2560, h: 1440, label: '2560 x 1440 (2K)', aspectRatio: '16:9' },
-            { w: 3840, h: 2160, label: '3840 x 2160 (4K)', aspectRatio: '16:9' }
-        ];
+        const commonResolutions = CAMERA_COMMON_RESOLUTIONS;
         
         let stream = null;
         let track = null;
@@ -764,7 +756,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         return uniqueResolutions.sort((a, b) => (b.w * b.h) - (a.w * a.h));
     }
     
-    async function settings_update_camera_resolution_options(deviceId, savedWidth, savedHeight) {
+    async function settings_update_camera_resolution_options(deviceId, savedWidth, savedHeight, savedMode) {
         const cameraResolutionOptionsContainer = document.getElementById('cameraResolutionOptions');
         const cameraResolutionSelected = document.getElementById('cameraResolutionSelected');
         
@@ -779,16 +771,25 @@ document.addEventListener('DOMContentLoaded', async () => {
             return false;
         }
         
+        const adaptiveOption = document.createElement('div');
+        adaptiveOption.className = 'select-option';
+        adaptiveOption.dataset.value = 'adaptive';
+        adaptiveOption.dataset.mode = 'adaptive';
+        adaptiveOption.textContent = window.i18n?.format_translate('settings.cameraResolutionAdaptive') || '自适应（推荐）';
+        cameraResolutionOptionsContainer.appendChild(adaptiveOption);
+
         resolutions.forEach(res => {
             const option = document.createElement('div');
             option.className = 'select-option';
             option.dataset.width = res.w;
             option.dataset.height = res.h;
+            option.dataset.mode = 'fixed';
             option.dataset.value = `${res.w}x${res.h}`;
             option.textContent = res.label;
             cameraResolutionOptionsContainer.appendChild(option);
         });
         
+        const mode = normalizeCameraResolutionMode(savedMode);
         const targetWidth = savedWidth || (resolutions[0]?.w || 0);
         const targetHeight = savedHeight || (resolutions[0]?.h || 0);
         const targetRes = `${targetWidth}x${targetHeight}`;
@@ -797,7 +798,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         let found = false;
         
         resOptions.forEach(option => {
-            if (option.dataset.value === targetRes) {
+            const matches = mode === 'adaptive'
+                ? option.dataset.mode === 'adaptive'
+                : option.dataset.value === targetRes;
+            if (matches && !found) {
                 cameraResolutionSelected.textContent = option.textContent;
                 option.classList.add('selected');
                 found = true;
@@ -805,7 +809,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
         
         if (!found && resOptions.length > 0) {
-            const defaultOption = resOptions[0];
+            const defaultOption = adaptiveOption;
             cameraResolutionSelected.textContent = defaultOption.textContent;
             defaultOption.classList.add('selected');
         }
@@ -1054,7 +1058,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     const currentResolutionOption = document.querySelector('#cameraResolutionOptions .select-option.selected');
                     const currentWidth = currentResolutionOption ? parseInt(currentResolutionOption.dataset.width) : null;
                     const currentHeight = currentResolutionOption ? parseInt(currentResolutionOption.dataset.height) : null;
-                    const success = await settings_update_camera_resolution_options(value, currentWidth, currentHeight);
+                    const currentMode = currentResolutionOption?.dataset.mode || 'adaptive';
+                    const success = await settings_update_camera_resolution_options(value, currentWidth, currentHeight, currentMode);
                     if (success) {
                         const newResolutionOption = document.querySelector('#cameraResolutionOptions .select-option.selected');
                         if (newResolutionOption) {
@@ -1083,6 +1088,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         cameraResolutionOptions.addEventListener('click', async (e) => {
             const option = e.target.closest('.select-option');
             if (!option) return;
+            const mode = option.dataset.mode === 'fixed' ? 'fixed' : 'adaptive';
             const width = parseInt(option.dataset.width);
             const height = parseInt(option.dataset.height);
             cameraResolutionSelected.textContent = option.textContent;
@@ -1090,7 +1096,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             option.classList.add('selected');
             closeSelect(cameraResolutionSelect);
             try {
-                await settings_save_all_local({ cameraWidth: width, cameraHeight: height });
+                if (mode === 'adaptive') {
+                    await settings_save_all_local({ cameraResolutionMode: 'adaptive' });
+                } else if (width > 0 && height > 0) {
+                    await settings_save_all_local({ cameraResolutionMode: 'fixed', cameraWidth: width, cameraHeight: height });
+                }
             } catch (error) {
                 console.error('保存分辨率设置失败:', error);
             }

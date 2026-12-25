@@ -240,7 +240,8 @@
         "pinchZoomV2Hint": "Incremental scaling + midpoint anchor (restart required)",
         "toolbarScale": "Toolbar size",
         "sidebarScale": "Sidebar size",
-        "openFailed": "設定ウィンドウを開けませんでした。アプリを再起動してください"
+        "openFailed": "設定ウィンドウを開けませんでした。アプリを再起動してください",
+        "cameraResolutionAdaptive": "自動（推奨）"
     },
     "oobe": {
         "welcome": "ViewStage へようこそ",

@@ -31,6 +31,13 @@ import { renderStrokesToContext, getPenEffectMode } from './modules/canvas/strok
 import { createHistoryCompactor } from './modules/canvas/history-compactor.js';
 import { build_lasso_erase_stroke, polygon_area } from './modules/canvas/region-erase.js';
 import { createSessionStore, SESSION_PLACEHOLDER } from './modules/session/session-store.js';
+import {
+    normalizeStageRotation,
+    calcStageImageFit,
+    unrotateStagePoint,
+    rotatedRectBounds
+} from './modules/canvas/stage-geometry.js';
+import { normalizeCameraResolutionMode } from './modules/camera/camera-resolution.js';
 
 const sessionStore = createSessionStore();
 window.__sessionStore = sessionStore;
@@ -299,17 +306,12 @@ function main_fetch_safe_scale() {
 }
 window.main_fetch_safe_scale = main_fetch_safe_scale;
 
-// ===== 屏幕坐标 → 画布坐标（精确版）=====
+// ===== 屏幕坐标 → 基准画布坐标 =====
 //
-// canvas-wrapper 带 transform: translate(canvasX, canvasY) scale(s)，transform-origin: 0 0。
-// 所以 wrapper 的屏幕矩形 = 容器矩形 + (canvasX, canvasY)，边长 = 画布逻辑尺寸 × s。
-// 画布坐标 c 与屏幕 x 的精确关系是 x = containerLeft + canvasX + c * s，
-// 即 c = (x - containerLeft - canvasX) / s。
-//
-// 旧写法用 getBoundingClientRect().left 当原点：wrapper 往往比容器还大（2 倍画布），
-// 溢出容器的部分会被裁切，Chrome 对溢出部分的 client rect 只做圆整近似，
-// 于是"预览图标偏了、实际擦除位置却是对的"；而且它再除以一次 s，
-// 相当于对缩放换算两次，缩放不是 1 时笔迹也会偏。
+// canvas-wrapper：屏幕 = 容器原点 + canvasX/Y + 基准点 × state.scale。
+// canvas-rotator：把图片与全部批注图层一起绕画布中心旋转，图片不再单独缩放。
+// 输入时先还原 wrapper 的平移/缩放，再绕中心反向旋转；这样斜着/倒着拿笔，
+// 落笔位置仍精确落在基准坐标系里，显示端由同一个旋转矩阵转回去。
 function main_get_input_container_rect() {
     const container = dom.canvasContainer || (dom.canvasWrapper && dom.canvasWrapper.parentElement);
     if (container) return container.getBoundingClientRect();
@@ -320,13 +322,41 @@ window.main_get_input_container_rect = main_get_input_container_rect;
 /** 屏幕坐标 → 画布逻辑坐标（批注坐标系） */
 function main_client_to_canvas(clientX, clientY) {
     const rect = main_get_input_container_rect();
-    const s = main_fetch_safe_scale();
-    return {
-        x: (clientX - rect.left - state.canvasX) / s,
-        y: (clientY - rect.top - state.canvasY) / s,
-    };
+    const rotation = main_fetch_active_rotation();
+    return unrotateStagePoint(
+        (clientX - rect.left - state.canvasX) / main_fetch_safe_scale(),
+        (clientY - rect.top - state.canvasY) / main_fetch_safe_scale(),
+        DRAW_CONFIG.canvasW / 2,
+        DRAW_CONFIG.canvasH / 2,
+        rotation
+    );
 }
 window.main_client_to_canvas = main_client_to_canvas;
+
+/** 当前主画面实际生效的旋转角（摄像头用预览角度，图片用该图自己的角度）。 */
+function main_fetch_active_rotation() {
+    if (state.isCameraOpen) return normalizeStageRotation(state.cameraRotation || 0);
+    const idx = state.currentImageIndex;
+    if (idx >= 0 && idx < state.imageList.length) {
+        return normalizeStageRotation(state.imageList[idx]?.rotation || 0);
+    }
+    return 0;
+}
+window.main_fetch_active_rotation = main_fetch_active_rotation;
+
+/** 同步旋转轴：整个画面层（底图 + 永久批注层 + 预览 SVG）共用。 */
+function main_update_scene_rotation() {
+    const rotator = dom.canvasRotator;
+    if (rotator) {
+        const rotation = main_fetch_active_rotation();
+        rotator.style.transformOrigin = 'center center';
+        rotator.style.transform = rotation ? `rotate(${rotation}deg)` : '';
+        rotator.dataset.rotation = String(rotation);
+    }
+    // 实时批注 overlay 在容器上，由它自己同步旋转；通知下次 flush 重设矩阵。
+    if (window.batchDrawManager) window.batchDrawManager._overlayTransformRotation = null;
+}
+window.main_update_scene_rotation = main_update_scene_rotation;
 
 /** 屏幕坐标 → canvas-wrapper 用户坐标（叠加层组件用，缩放由 wrapper 自己承担） */
 function main_client_to_wrapper_local(clientX, clientY) {
@@ -715,9 +745,10 @@ let state = {
     isPalmErasing: false,
     savedDrawMode: null,
     palmEraserSize: 60,
-    // 触屏防误触锁：默认开启、仅本次运行有效、不读取也不写入个性化设置。
-    // 移动模式始终允许二指旋转/缩放；锁只阻止批注/橡皮/圈选时被二指手势抢占。
-    rotationScaleLocked: true,
+    // 展台分辨率：新装和升级后默认自适应，固定档位仍可在设置中选择。
+    cameraResolutionMode: 'adaptive',
+    cameraActualWidth: 0,
+    cameraActualHeight: 0,
     // 触屏批注按 pointerId 独立：每根手指一笔，各自拥有笔画与预览 batcher。
     _drawLanes: new Map(),
     _drawSessionLanes: [],
@@ -933,7 +964,6 @@ async function main_session_flush_current(options = {}) {
                 eraserSize: DRAW_CONFIG.eraserSize,
                 penSizePresets: DRAW_CONFIG.penSizePresets,
                 eraserSizePresets: DRAW_CONFIG.eraserSizePresets,
-                rotationScaleLocked: !!state.rotationScaleLocked,
                 note: '画笔颜色/粗细/橡皮/预设仅本次运行有效，不写入 config.json'
             });
         } catch (_) {}
@@ -1214,6 +1244,11 @@ function main_setup_pdf_file_open() {
             needRestartCamera = true;
         }
         
+        if (settings.cameraResolutionMode !== undefined) {
+            state.cameraResolutionMode = normalizeCameraResolutionMode(settings.cameraResolutionMode);
+            console.log('摄像头分辨率模式已更改:', state.cameraResolutionMode);
+            needRestartCamera = true;
+        }
         if (settings.cameraWidth !== undefined && settings.cameraHeight !== undefined) {
             state.cameraWidth = settings.cameraWidth;
             state.cameraHeight = settings.cameraHeight;
@@ -1731,7 +1766,7 @@ async function main_update_canvas_size(newScreenW, newScreenH) {
     dom.canvasWrapper.style.width = DRAW_CONFIG.canvasW + 'px';
     dom.canvasWrapper.style.height = DRAW_CONFIG.canvasH + 'px';
     
-    window.tileRenderer.init_tiles(dom.canvasWrapper);
+    window.tileRenderer.init_tiles(dom.canvasRotator || dom.canvasWrapper);
     
     if (window.batchDrawManager) {
         window.batchDrawManager.resize_overlay(newScreenW, newScreenH, DRAW_CONFIG.dpr);
@@ -1938,18 +1973,8 @@ function main_setup_gesture_system() {
             }
         }
 
-        // 触屏意图完全由共享策略决定（锁定多指各画各的；解锁后二指优先手势）。
-        const action = touch_pointer_down_action(
-            state.drawMode,
-            state.rotationScaleLocked,
-            input.activeCount
-        );
-        if (action === 'gesture') {
-            // 解锁时二指落下：未完成的试笔属于误触，丢弃并恢复擦除预览，让 pinch 无冲突接管。
-            if (state._drawSessionLanes.length > 0) main_discard_draw_session();
-            main_lasso_erase_cancel();
-            return;
-        }
+        // 永久固定策略：批注/橡皮各指独立，圈选只跟随首指，绝不让位给二指手势。
+        const action = touch_pointer_down_action(state.drawMode, input.activeCount);
         if (action === 'ignore' || action === 'none') return;
         main_hide_pen_control_panel();
         if (action === 'region') {
@@ -2091,9 +2116,9 @@ function main_setup_gesture_system() {
 
     // ------- 两指捏合（缩放 + 平移） -------
     const useV2 = DRAW_CONFIG.pinchZoomV2 === true;
-    // 移动模式始终允许；非移动模式由多指批注锁决定（锁开=多指各画各的，锁关=二指优先）。
+    // 永久固定：只有移动模式可启动二指手势；批注/橡皮/圈选永远各指独立。
     const pinchOptions = {
-        canStart: () => touch_pinch_allowed(state.drawMode, state.rotationScaleLocked)
+        canStart: () => touch_pinch_allowed(state.drawMode)
     };
     const pinch = useV2 ? new PinchZoomSourceV2(input, pinchOptions) : new PinchZoomSource(input, pinchOptions);
     window._gesturePinch = pinch;
@@ -2110,7 +2135,7 @@ function main_setup_gesture_system() {
         state.isDragging = false;
         drag.cancelDrag();
 
-        // 解锁模式下第二指落下时已丢弃试笔；这里兜底清理任何遗留的未提交通道。
+        // 兜底清理任何遗留的未提交通道（正常锁定策略下批注/橡皮不会进入 pinch）。
         if (state._drawSessionLanes.length > 0) main_discard_draw_session();
 
         state.isScaling = true;
@@ -2120,6 +2145,7 @@ function main_setup_gesture_system() {
         state._gestureStartRotation = state.isCameraOpen
             ? (state.cameraRotation || 0)
             : main_fetch_current_image_rotation();
+        state._gestureRotationTarget = state._gestureStartRotation;
 
         // 缩放边界阻尼器：消除贴墙时的触控噪声"呼吸"抖动
         state._zoomDamper ??= new ZoomWallDamper();
@@ -2150,8 +2176,29 @@ function main_setup_gesture_system() {
     pinch.onPinchDelta = (ev) => {
         if (!state.isScaling) return;
         const maxScale = DRAW_CONFIG.maxScaleImage;
+        let degFromStart = 0;
+        let rotationJustStarted = false;
 
-        if (useV2) {
+        // 单一旋转：一旦二指夹角超过旋转死区，就锁定为纯旋转手势，
+        // 还原此前可能已累积的缩放/平移，并忽略后续两指距离与中点变化。
+        // 这样旋转时图片、批注都不会被同时放大、缩小或拖动。
+        if (useV2 && typeof ev.angleFromStart === 'number') {
+            degFromStart = ev.angleFromStart * 180 / Math.PI;
+            if (!state._gestureRotating && Math.abs(degFromStart) >= 8) {
+                state._gestureRotating = true;
+                rotationJustStarted = true;
+                state.scale = state.startScale;
+                state.canvasX = state.startCanvasX;
+                state.canvasY = state.startCanvasY;
+                state._gestureRotationTarget = (state._gestureStartRotation || 0) + degFromStart;
+                main_update_move_bound();
+                main_update_canvas_position();
+            }
+        }
+
+        if (state._gestureRotating) {
+            // 纯旋转阶段：不再执行任何缩放或平移。
+        } else if (useV2) {
             // V2: 增量式缩放 + 中点锚点 + 边界阻尼（贴墙吸收噪声，累计越界 2% 才脱离）
             state.scale = state._zoomDamper.update(ev.scale);
             // 中点锚点：保持画布上初始中点位置跟随当前中点
@@ -2178,24 +2225,21 @@ function main_setup_gesture_system() {
             state.canvasY = ev.finger0.y - state.startFinger0CY * state.scale;
         }
 
-        main_update_move_bound();
-        main_update_canvas_position();
-
-        // 两指旋转：能进入这里说明本次二指已被输入策略允许（移动模式或解锁）。
-        if (useV2 && typeof ev.angleFromStart === 'number') {
-            const degFromStart = ev.angleFromStart * 180 / Math.PI;
-            if (!state._gestureRotating && Math.abs(degFromStart) > 8) {
-                state._gestureRotating = true;
+        if (!state._gestureRotating) {
+            main_update_move_bound();
+            main_update_canvas_position();
+        } else {
+            // 进入纯旋转的首帧补齐起始到死区的角度；之后按增量累计，
+            // 这样连续旋转跨过 ±180° 也不会反向跳变，更不会吞掉前 8°。
+            let targetDeg = state._gestureRotationTarget;
+            if (!rotationJustStarted && ev.angleDelta) {
+                targetDeg += ev.angleDelta * 180 / Math.PI;
+                state._gestureRotationTarget = targetDeg;
             }
-            if (state._gestureRotating) {
-                const deltaDeg = (ev.angleDelta || 0) * 180 / Math.PI;
-                if (deltaDeg !== 0) {
-                    if (state.isCameraOpen) {
-                        main_set_camera_rotation((state.cameraRotation || 0) + deltaDeg);
-                    } else if (main_fetch_current_image_entry()) {
-                        main_set_current_image_rotation(main_fetch_current_image_rotation() + deltaDeg);
-                    }
-                }
+            if (state.isCameraOpen) {
+                main_set_camera_rotation(targetDeg);
+            } else if (main_fetch_current_image_entry()) {
+                main_set_current_image_rotation(targetDeg);
             }
         }
 
@@ -2213,6 +2257,7 @@ function main_setup_gesture_system() {
 
     pinch.onPinchCompleted = () => {
         state.isScaling = false;
+        const completedByRotation = state._gestureRotating;
         if (state._gestureRotating) {
             state._gestureRotating = false;
             // 只有摄像头预览角度才保存为默认值；图片角度只属于那张图。
@@ -2223,8 +2268,9 @@ function main_setup_gesture_system() {
         main_cancel_zoom_debounce();
 
         // 缩放结束后：仍有手指在屏幕上的，进入残余拖拽模式，
-        // 记录当前手指 ID，后续只接受该手指的 inputMove/inputUp
-        if (input.activeCount >= 1 && state.drawMode === 'move') {
+        // 记录当前手指 ID，后续只接受该手指的 inputMove/inputUp。
+        // 纯旋转手势不进入残余拖拽：单指继续移动不能又把图片拖走。
+        if (!completedByRotation && input.activeCount >= 1 && state.drawMode === 'move') {
             const ev = input.activeEvents[0];
             if (ev) {
                 state.isDragging = false;
@@ -2241,7 +2287,7 @@ function main_setup_gesture_system() {
                 state._gestureVy = 0;
                 dom.canvasWrapper.classList.add('dragging');
             }
-        } else if (input.activeCount === 0) {
+        } else if (!completedByRotation && input.activeCount === 0) {
             main_update_move_bound();
             main_update_canvas_position();
 
@@ -2316,7 +2362,6 @@ function main_setup_settings_events() {
         rotSlider.addEventListener('pointercancel', () => { rotPointerDown = false; });
     }
     main_sync_rotation_ui();
-    main_sync_rotation_lock_ui();
 
     // 亮度 / 对比度 / 黑白 控件
     const brightnessEl = document.getElementById('cameraBrightness');
@@ -2583,7 +2628,6 @@ function main_setup_tool_events() {
     if (dom.btnRedo) dom.btnRedo.addEventListener('click', dispatch_redo);
     document.getElementById('btnZoomIn')?.addEventListener('click', main_zoom_in);
     document.getElementById('btnZoomOut')?.addEventListener('click', main_zoom_out);
-    document.getElementById('btnRotateLock')?.addEventListener('click', () => main_toggle_rotation_scale_lock());
     // 设置窗口中的「切换摄像头」按钮通过事件请求主窗口执行。
     try {
         window.__TAURI__?.event.listen('camera-switch-requested', () => main_handle_switch_camera());
@@ -3319,6 +3363,7 @@ function main_get_palm_session() {
             defaultEraserSize: DRAW_CONFIG.palmEraserSize,
             getCanvasRect: () => dom.canvasWrapper.getBoundingClientRect(),
             getScale: main_fetch_safe_scale,
+            toCanvas: (clientX, clientY) => main_client_to_canvas(clientX, clientY),
             showHint: main_show_palm_eraser_hint,
             updateHint: main_update_palm_eraser_hint,
             hideHint: main_hide_palm_eraser_hint,
@@ -3442,55 +3487,7 @@ function main_handle_wheel(e) {
     }
 }
 
-/** 同步主界面与小黑的“多指批注锁”按钮（默认开启，仅本次运行有效）。 */
-function main_sync_rotation_lock_ui() {
-    const locked = state.rotationScaleLocked === true;
-    const btn = document.getElementById('btnRotateLock');
-    if (btn) {
-        btn.classList.toggle('active', locked);
-        btn.setAttribute('aria-pressed', locked ? 'true' : 'false');
-        btn.title = locked
-            ? '多指批注锁：已开启（批注/橡皮各指独立；移动时仍可二指旋转/缩放，点击关闭）'
-            : '多指批注锁：已关闭（任何模式下二指都优先旋转/缩放，点击开启）';
-    }
-    const bbBtn = document.getElementById('bbBtnRotateLock');
-    if (bbBtn) {
-        bbBtn.classList.toggle('active', locked);
-        bbBtn.setAttribute('aria-pressed', locked ? 'true' : 'false');
-        bbBtn.title = locked
-            ? '多指批注锁：已开启（批注/橡皮各指独立；移动时仍可二指缩放，点击关闭）'
-            : '多指批注锁：已关闭（任何模式下二指都优先缩放，点击开启）';
-    }
-}
-
-/**
- * 多指批注锁（默认开启，不写入任何设置，仅本次运行有效）。
- * 开启：批注/橡皮每指独立，圈选只认真首指；移动模式仍可二指旋转/缩放。
- * 关闭：批注/橡皮/圈选都让位给二指旋转/缩放。
- */
-function main_toggle_rotation_scale_lock(force) {
-    const next = typeof force === 'boolean' ? force : !state.rotationScaleLocked;
-    const bb = window.blackboardManager;
-    const mode = bb?.is_open ? bb.draw_mode : state.drawMode;
-    state.rotationScaleLocked = next;
-    if (next && mode !== 'move') {
-        // 非移动模式开锁 -> 锁定：打断正在进行的二指手势，后续触点按多指批注规则处理。
-        if (state.isScaling) window._gesturePinch?.cancelPinch?.();
-        if (bb?.bb_state?.is_scaling) bb._pinch_source?.cancelPinch?.();
-    }
-    if (!next) {
-        // 关闭锁定：当前未提交的多指试笔立即丢弃，二指旋转/缩放获得最高优先级。
-        if (state._drawSessionLanes?.length) main_discard_draw_session();
-        bb?.drawing_engine?.discard_active_lanes?.();
-    }
-    main_sync_rotation_lock_ui();
-    main_show_toast(next
-        ? '多指批注锁已开启：批注/橡皮各指独立，移动时仍可二指旋转缩放'
-        : '多指批注锁已关闭：任何模式都优先识别二指旋转缩放', 2200);
-    return state.rotationScaleLocked;
-}
-
-/** 工具栏放大/缩小按钮：以视口中心为锚点；不受二指锁定影响。 */
+/** 工具栏放大/缩小按钮：以视口中心为锚点。 */
 function main_zoom_by(factor) {
     const min = DRAW_CONFIG.minScale;
     const max = DRAW_CONFIG.maxScaleImage || 4;
@@ -3667,9 +3664,9 @@ function main_start_draw_lane(pointerId, clientX, clientY, type) {
         lastX: 0,
         lastY: 0
     };
-    const s = state.scale || 1;
-    lane.lastX = (clientX - lane.drawRect.left - state.canvasX) / s;
-    lane.lastY = (clientY - lane.drawRect.top - state.canvasY) / s;
+    const startPoint = main_client_to_canvas(clientX, clientY);
+    lane.lastX = startPoint.x;
+    lane.lastY = startPoint.y;
     lane.batch.eraserShape = stroke.eraserShape;
     lane.batch.batch_draw_init_start();
     state._drawLanes.set(pointerId, lane);
@@ -3715,10 +3712,9 @@ function main_save_lane_stroke_point(lane, fromX, fromY, toX, toY) {
 
 function main_append_lane_point(lane, clientX, clientY, forceFinal) {
     if (!lane || !lane.active || !lane.stroke) return;
-    const rect = lane.drawRect || main_get_input_container_rect();
-    const s = main_fetch_safe_scale();
-    const x = (clientX - rect.left - state.canvasX) / s;
-    const y = (clientY - rect.top - state.canvasY) / s;
+    const point = main_client_to_canvas(clientX, clientY);
+    const x = point.x;
+    const y = point.y;
     const dx = x - lane.lastX;
     const dy = y - lane.lastY;
     if (dx * dx + dy * dy > 1 || (forceFinal && (dx !== 0 || dy !== 0))) {
@@ -4035,7 +4031,7 @@ function main_update_history_button_status() {
 function main_delete_draw_canvas() {
     if (window.tileRenderer) {
         window.tileRenderer.destroy_all();
-        window.tileRenderer.init_tiles(dom.canvasWrapper);
+        window.tileRenderer.init_tiles(dom.canvasRotator || dom.canvasWrapper);
     }
     if (window.batchDrawManager) {
         window.batchDrawManager.clear_overlay();
@@ -4110,7 +4106,7 @@ let _lasso_calib = null;
 
 function main_lasso_get_svg() {
     if (_lasso_svg_el && _lasso_svg_el.isConnected) return _lasso_svg_el;
-    const wrapper = dom.canvasWrapper;
+    const wrapper = dom.canvasRotator || dom.canvasWrapper;
     if (!wrapper) return null;
 
     const ns = 'http://www.w3.org/2000/svg';
@@ -4471,6 +4467,8 @@ async function main_show_load_database_dialog() {
     main_hide_menu();
     if (!sessionStore.ready) await sessionStore.init();
     const sessions = await sessionStore.listSessions();
+    const currentArchived = await sessionStore.listCurrentArchivedSession();
+    if (currentArchived) sessions.unshift(currentArchived);
     document.getElementById('vsSessionLoadOverlay')?.remove();
     const overlay = document.createElement('div');
     overlay.id = 'vsSessionLoadOverlay';
@@ -4513,10 +4511,11 @@ async function main_show_load_database_dialog() {
             row.style.cssText = 'display:block;width:100%;text-align:left;margin:6px 0;padding:10px 12px;cursor:pointer;';
             const mainLine = document.createElement('div');
             mainLine.style.cssText = 'font-weight:600;';
-            mainLine.textContent = s.id.replace('_', '  ');
+            mainLine.textContent = s.id.replace('_', '  ') + (s.isCurrentArchivedOnly ? '（本次运行 · 已删除归档）' : '');
             const subLine = document.createElement('div');
             subLine.style.cssText = 'font-size:12px;opacity:.7;margin-top:4px;';
-            subLine.textContent = `${s.imageCount} 张图片  ·  ${s.dir}`;
+            const archivedCount = Number(s.archivedCount) || 0;
+            subLine.textContent = `${s.isCurrentArchivedOnly ? `已删除归档 ${archivedCount} 张` : `${s.imageCount} 张图片${archivedCount ? ` · 已删除归档 ${archivedCount} 张` : ''}`}  ·  ${s.dir}`;
             row.appendChild(mainLine); row.appendChild(subLine);
             row.addEventListener('click', () => render_images(s));
             dialog.appendChild(row);
@@ -4526,14 +4525,21 @@ async function main_show_load_database_dialog() {
     };
 
     const render_images = (s) => {
-        const items = s.manifest?.images || [];
+        const activeItems = Array.isArray(s.manifest?.images) ? s.manifest.images : [];
+        const archivedItems = Array.isArray(s.manifest?.deletedImages) ? s.manifest.deletedImages : [];
+        const items = s.isCurrentArchivedOnly
+            ? archivedItems.map((it, i) => ({ ...it, _manifestIndex: activeItems.length + i, _archived: true }))
+            : [...activeItems.map((it, i) => ({ ...it, _manifestIndex: i, _archived: false })),
+               ...archivedItems.map((it, i) => ({ ...it, _manifestIndex: activeItems.length + i, _archived: true }))];
         dialog.replaceChildren(title);
         overlay.dataset.step = 'images';
         overlay.dataset.sessionId = s.id;
         const heading = document.createElement('div');
         heading.style.cssText = 'font-weight:600;margin:4px 0 8px;';
-        heading.textContent = `${s.id.replace('_', '  ')} · 已保存 ${items.length} 张图片`;
-        tip.textContent = '勾选要加入本次运行的图片（可多选）。只读取所选图片；当前已有的图片和画面保持不变，之后保存到本次运行的新版本目录。';
+        heading.textContent = s.isCurrentArchivedOnly
+            ? `${s.id.replace('_', '  ')} · 已删除归档 ${items.length} 张`
+            : `${s.id.replace('_', '  ')} · 已保存 ${activeItems.length} 张图片${archivedItems.length ? ` · 已删除归档 ${archivedItems.length} 张` : ''}`;
+        tip.textContent = '勾选要加入本次运行的图片（可多选）。只读取所选图片；当前已有的图片和画面保持不变，之后保存到本次运行的新版本目录。标为“已删除归档”的照片仍保存在数据库里，恢复时会作为新副本导入，不会改动原归档。';
         dialog.appendChild(heading); dialog.appendChild(tip);
         const list = document.createElement('div');
         list.id = 'vsSessionImageChoices';
@@ -4544,7 +4550,8 @@ async function main_show_load_database_dialog() {
             empty.textContent = '这次运行没有保存图片。';
             list.appendChild(empty);
         }
-        items.forEach((item, index) => {
+        items.forEach((item, displayIndex) => {
+            const index = item._manifestIndex;
             const label = document.createElement('label');
             label.className = 'vs-session-image-choice';
             label.style.cssText = 'display:flex;align-items:flex-start;gap:9px;padding:8px 10px;border:1px solid rgba(128,128,128,.28);border-radius:8px;cursor:pointer;';
@@ -4553,7 +4560,10 @@ async function main_show_load_database_dialog() {
             box.style.cssText = 'margin-top:2px;flex:0 0 auto;';
             const text = document.createElement('span'); text.style.cssText = 'line-height:1.5;';
             const rot = Number(item.rotation) || 0;
-            text.textContent = `${index + 1}. ${item.name || `图片${index + 1}`}${rot ? `  ·  旋转 ${rot}°` : ''}`;
+            const deletedSuffix = item._archived
+                ? `  ·  已删除归档${item.deletedAt ? `（${new Date(item.deletedAt).toLocaleString()}）` : ''}`
+                : '';
+            text.textContent = `${displayIndex + 1}. ${item.name || `已删除图片${displayIndex + 1}`}${rot ? `  ·  旋转 ${rot}°` : ''}${deletedSuffix}`;
             label.appendChild(box); label.appendChild(text);
             list.appendChild(label);
         });
@@ -4614,7 +4624,9 @@ async function main_load_session_from_disk(sessionDir, indexes = null) {
     try {
         main_show_toast('正在读取数据库…', 1500);
         const manifest = JSON.parse(await window.__TAURI__.fs.readTextFile(sessionDir + '\\manifest.json'));
-        const items = Array.isArray(manifest.images) ? manifest.images : [];
+        const activeItems = Array.isArray(manifest.images) ? manifest.images : [];
+        const archivedItems = Array.isArray(manifest.deletedImages) ? manifest.deletedImages : [];
+        const items = [...activeItems, ...archivedItems];
         if (!items.length) {
             main_show_toast('该会话没有可加载的图片', 3000);
             return { ok: false, imported: 0, failed: 0, kept, total: kept, error: '该会话没有可加载的图片' };
@@ -4700,46 +4712,29 @@ async function main_handle_factory_reset() {
 async function main_export_merged_image() {
     const offscreen = main_fetch_offscreen_canvas();
     const mergedCtx = offscreen.ctx;
+    const W = DRAW_CONFIG.canvasW, H = DRAW_CONFIG.canvasH;
+    const pxScaleX = offscreen.canvas.width / W;
+    const pxScaleY = offscreen.canvas.height / H;
 
     mergedCtx.fillStyle = '#3a3a3a';
-    mergedCtx.fillRect(0, 0, DRAW_CONFIG.canvasW, DRAW_CONFIG.canvasH);
+    mergedCtx.fillRect(0, 0, W, H);
 
     const imgEl = dom.imageElement;
     const hasImg = !!(imgEl && imgEl.src && imgEl.style.width);
     let boxX = 0;
     let boxY = 0;
-    let boxW = DRAW_CONFIG.canvasW;
-    let boxH = DRAW_CONFIG.canvasH;
+    let boxW = W;
+    let boxH = H;
 
     if (hasImg) {
         boxX = parseFloat(imgEl.style.left) || 0;
         boxY = parseFloat(imgEl.style.top) || 0;
-        boxW = parseFloat(imgEl.style.width) || DRAW_CONFIG.canvasW;
-        boxH = parseFloat(imgEl.style.height) || DRAW_CONFIG.canvasH;
-        // 图片可能带"按图独立"的旋转角度：导出时同样旋转绘制，
-        // 并把裁剪框换成旋转后的包围盒，避免导出的图缺角。
-        const exportRotation = main_fetch_current_image_rotation();
-        if (exportRotation) {
-            const exportRad = exportRotation * Math.PI / 180;
-            const exportAbsCos = Math.abs(Math.cos(exportRad));
-            const exportAbsSin = Math.abs(Math.sin(exportRad));
-            const centerX = boxX + boxW / 2;
-            const centerY = boxY + boxH / 2;
-            mergedCtx.save();
-            mergedCtx.translate(centerX, centerY);
-            mergedCtx.rotate(exportRad);
-            mergedCtx.drawImage(imgEl, -boxW / 2, -boxH / 2, boxW, boxH);
-            mergedCtx.restore();
-
-            const rotatedW = boxW * exportAbsCos + boxH * exportAbsSin;
-            const rotatedH = boxW * exportAbsSin + boxH * exportAbsCos;
-            boxX = centerX - rotatedW / 2;
-            boxY = centerY - rotatedH / 2;
-            boxW = rotatedW;
-            boxH = rotatedH;
-        } else {
-            mergedCtx.drawImage(imgEl, boxX, boxY, boxW, boxH);
-        }
+        boxW = parseFloat(imgEl.style.width) || W;
+        boxH = parseFloat(imgEl.style.height) || H;
+        mergedCtx.save();
+        mergedCtx.filter = imgEl.style.filter || 'none';
+        mergedCtx.drawImage(imgEl, boxX, boxY, boxW, boxH);
+        mergedCtx.restore();
     }
 
     const tr = window.tileRenderer;
@@ -4757,12 +4752,28 @@ async function main_export_merged_image() {
         }
     }
 
-    // 只导出画面本身的范围，去掉 2 倍画布的多余留白
+    // 图片与批注已是同一基准场景。整体绕画布中心旋转后，只裁剪旋转后的图片包围盒；
+    // 不再把图片单独旋转导致批注留在原地，也不再按角度重新适配大小。
+    const exportRotation = hasImg ? main_fetch_current_image_rotation() : 0;
+    const bounds = hasImg && exportRotation
+        ? rotatedRectBounds(boxX, boxY, boxW, boxH, W / 2, H / 2, exportRotation)
+        : { x: boxX, y: boxY, width: boxW, height: boxH };
     const crop = document.createElement('canvas');
-    crop.width = Math.max(1, Math.round(boxW));
-    crop.height = Math.max(1, Math.round(boxH));
+    crop.width = Math.max(1, Math.ceil(bounds.width * pxScaleX));
+    crop.height = Math.max(1, Math.ceil(bounds.height * pxScaleY));
     const cropCtx = crop.getContext('2d');
-    cropCtx.drawImage(offscreen.canvas, boxX, boxY, boxW, boxH, 0, 0, crop.width, crop.height);
+    cropCtx.fillStyle = '#3a3a3a';
+    cropCtx.fillRect(0, 0, crop.width, crop.height);
+    cropCtx.save();
+    cropCtx.translate(-bounds.x * pxScaleX, -bounds.y * pxScaleY);
+    if (exportRotation) {
+        cropCtx.translate((W / 2) * pxScaleX, (H / 2) * pxScaleY);
+        cropCtx.rotate(exportRotation * Math.PI / 180);
+        cropCtx.translate(-(W / 2) * pxScaleX, -(H / 2) * pxScaleY);
+    }
+    cropCtx.drawImage(offscreen.canvas, 0, 0, offscreen.canvas.width, offscreen.canvas.height,
+        0, 0, W * pxScaleX, H * pxScaleY);
+    cropCtx.restore();
     main_release_offscreen_canvas(offscreen);
 
     const dataUrl = crop.toDataURL('image/png');
@@ -4909,6 +4920,7 @@ function main_set_camera_rotation(deg, persist = false) {
     if (state.isCameraOpen) {
         main_update_camera_video_style();
     }
+    if (state.isCameraOpen) main_update_scene_rotation();
     const rotSlider = document.getElementById('cameraRotationSlider');
     const rotValueEl = document.getElementById('cameraRotationValue');
     if (rotSlider) rotSlider.value = String(Math.round(state.cameraRotation));
@@ -4982,50 +4994,37 @@ function main_normalize_rotation(deg) {
     return Math.round(n * 10) / 10;
 }
 
-/** 计算旋转后的等比适配（返回未旋转的绘制框 + 旋转后的包围盒尺寸） */
-function main_calc_image_fit(imgW, imgH, rotationDeg) {
+/**
+ * 计算图片固定基础摆放（与角度无关）。
+ * 旋转时绝不重新 fit，否则角度变化会带着图片一起放大/缩小；
+ * 显示旋转由 canvas-rotator 对图片和批注整体执行。
+ * 保留第三个参数只为兼容旧调用点，不再参与计算。
+ */
+function main_calc_image_fit(imgW, imgH) {
     const fill2x = DRAW_CONFIG.canvasFill2x;
     const baseW = fill2x ? DRAW_CONFIG.canvasW : DRAW_CONFIG.screenW;
     const baseH = fill2x ? DRAW_CONFIG.canvasH : DRAW_CONFIG.screenH;
-
-    const rotRad = main_normalize_rotation(rotationDeg) * Math.PI / 180;
-    const absCos = Math.abs(Math.cos(rotRad));
-    const absSin = Math.abs(Math.sin(rotRad));
-    // 任意角度旋转后按包围盒等比适配，保证整张图完整可见且居中
-    const bboxW = imgW * absCos + imgH * absSin;
-    const bboxH = imgW * absSin + imgH * absCos;
-    const fitScale = Math.min(baseW / bboxW, baseH / bboxH);
-    const drawW = imgW * fitScale;
-    const drawH = imgH * fitScale;
-
-    return {
-        drawW,
-        drawH,
-        drawX: (DRAW_CONFIG.canvasW - drawW) / 2,
-        drawY: (DRAW_CONFIG.canvasH - drawH) / 2,
-        bboxW: drawW * absCos + drawH * absSin,
-        bboxH: drawW * absSin + drawH * absCos
-    };
+    return calcStageImageFit(imgW, imgH, baseW, baseH, DRAW_CONFIG.canvasW, DRAW_CONFIG.canvasH);
 }
 
-/** 按当前图片的旋转角度摆放 #imageElement（居中 + CSS rotate） */
+/** 摆放 #imageElement 的固定基础几何；实际旋转由中心旋转轴统一承担。 */
 function main_apply_image_geometry(imgW, imgH) {
     if (!imgW || !imgH) return;
-    const rotation = main_fetch_current_image_rotation();
-    const fit = main_calc_image_fit(imgW, imgH, rotation);
+    const fit = main_calc_image_fit(imgW, imgH);
     dom.imageElement.style.left = fit.drawX + 'px';
     dom.imageElement.style.top = fit.drawY + 'px';
     dom.imageElement.style.width = fit.drawW + 'px';
     dom.imageElement.style.height = fit.drawH + 'px';
     dom.imageElement.style.transformOrigin = 'center center';
-    dom.imageElement.style.transform = rotation ? `rotate(${rotation}deg)` : '';
+    dom.imageElement.style.transform = '';
+    main_update_scene_rotation();
 }
 
-/** 只重算图片层几何与旋转，不动 src、不重绘批注（滑块拖动时调用，开销极小） */
+/** 更新旋转轴；图片基础几何不变，批注与底图共享同一个旋转，无需重采样。 */
 function main_update_image_rotation_transform() {
     const img = dom.imageElement;
-    if (!img || !img.src) return;
-    main_apply_image_geometry(img.naturalWidth || 0, img.naturalHeight || 0);
+    if (img && img.src) main_apply_image_geometry(img.naturalWidth || 0, img.naturalHeight || 0);
+    else main_update_scene_rotation();
 }
 
 /** 设置当前选中图片的旋转角度（0~359.9，顺时针为正） */
@@ -5062,6 +5061,7 @@ function main_sync_rotation_ui() {
     const rotValueEl = document.getElementById('cameraRotationValue');
     if (rotSlider) rotSlider.value = String(shown);
     if (rotValueEl) rotValueEl.textContent = `${shown}°`;
+    main_update_scene_rotation();
 }
 
 /** 旋转入口：设置面板的 ↺ / ↻ 按钮，以及 Tauri 的 rotate-image 事件 */
@@ -5312,41 +5312,82 @@ async function main_update_image_selection_impl(index) {
     console.log(`切换到图片 ${index + 1}`);
 }
 
+let main_image_delete_queue = Promise.resolve();
+
+/**
+ * 删除相册照片。删除前必须先写入会话数据库并归档（保留全部版本），
+ * 数据库写入失败时取消这次删除，绝不出现“界面删了、数据库没存”的丢图。
+ */
 function main_delete_image(index) {
-    if (index < 0 || index >= state.imageList.length) return;
-    
     const imgData = state.imageList[index];
-    if (imgData.full && imgData.full.startsWith('blob:')) {
-        URL.revokeObjectURL(imgData.full);
+    if (!imgData) return Promise.resolve(null);
+    const p = main_image_delete_queue.then(() => main_delete_image_archived(imgData));
+    main_image_delete_queue = p.catch(() => {});
+    return p;
+}
+
+async function main_delete_image_archived(imgData) {
+    let index = state.imageList.indexOf(imgData);
+    if (index < 0) return null;
+    if (!sessionStore.ready) {
+        main_show_toast('会话数据库尚未就绪，照片未删除', 3200);
+        return null;
     }
-    if (imgData.thumbnail && imgData.thumbnail.startsWith('blob:')) {
-        URL.revokeObjectURL(imgData.thumbnail);
-    }
-    
-    state.imageList.splice(index, 1);
-    if (imgData.dbId && sessionStore.ready) {
-        sessionStore.removeEntry(imgData).then(() => sessionStore.writeManifest(state.imageList)).catch(() => {});
-    }
-    
-    if (state.currentImageIndex === index) {
-        if (state.imageList.length > 0) {
-            const newIndex = Math.min(index, state.imageList.length - 1);
-            state.currentImageIndex = -1;
-            main_update_image_selection(newIndex);
-        } else {
-            state.currentImageIndex = -1;
-            state.currentImage = null;
-            main_delete_image_layer();
-            main_delete_draw_canvas();
-            main_update_photo_button_state();
-            main_init_camera();
+    try {
+        const isCurrent = state.currentImageIndex === index && !!state.currentImage;
+        // 当前正在编辑/展示的照片：先把此刻的完整批注、旋转角度、合成图写为新版本。
+        if (isCurrent) {
+            const saved = await main_session_flush_current({ release: false, entry: imgData });
+            if (!saved) throw new Error('当前照片保存失败');
+        } else if (!imgData.dbId || !imgData._dbVersion) {
+            const saved = await main_session_persist_entry(imgData, {
+                strokes: imgData._restoreStrokes || [],
+                release: false
+            });
+            if (!saved) throw new Error('照片保存失败');
         }
-    } else if (state.currentImageIndex > index) {
-        state.currentImageIndex--;
+        if (!imgData.dbId || !imgData._dbVersion) throw new Error('照片尚未写入数据库');
+
+        index = state.imageList.indexOf(imgData);
+        if (index < 0) return null;
+        const remaining = state.imageList.filter(e => e !== imgData);
+        const archived = await sessionStore.archiveEntry(imgData, { entries: remaining });
+
+        // 只有归档写盘成功后才从当前相册移除；图片目录与历史版本一律保留。
+        if (imgData.full && imgData.full.startsWith('blob:')) {
+            URL.revokeObjectURL(imgData.full);
+        }
+        if (imgData.thumbnail && imgData.thumbnail.startsWith('blob:')) {
+            URL.revokeObjectURL(imgData.thumbnail);
+        }
+        state.imageList.splice(index, 1);
+        imgData._archivedIntoDatabase = true;
+
+        if (state.currentImageIndex === index) {
+            if (state.imageList.length > 0) {
+                const newIndex = Math.min(index, state.imageList.length - 1);
+                state.currentImageIndex = -1;
+                main_update_image_selection(newIndex);
+            } else {
+                state.currentImageIndex = -1;
+                state.currentImage = null;
+                main_delete_image_layer();
+                main_delete_draw_canvas();
+                main_update_photo_button_state();
+                main_init_camera();
+            }
+        } else if (state.currentImageIndex > index) {
+            state.currentImageIndex--;
+        }
+
+        main_update_sidebar_content();
+        console.log(`删除图片 ${index + 1}：已保存到数据库归档`);
+        return archived;
+    } catch (e) {
+        console.error('[delete] 照片归档失败，已取消删除:', e);
+        main_show_toast(`保存到数据库失败，照片未删除：${e?.message || e}`, 4200);
+        return null;
     }
-    
-    main_update_sidebar_content();
-    console.log(`删除图片 ${index + 1}`);
 }
 
 let lastSidebarSelection = -2;
@@ -5880,6 +5921,7 @@ async function main_update_camera_state(open, options = {}) {
     } else {
         await cameraManager.close(options);
     }
+    main_update_scene_rotation();
 }
 
 async function main_init_camera() { await cameraManager.toggle(); }
@@ -6220,7 +6262,14 @@ function main_debug_build_snapshot() {
         camera: {
             isOpen: !!state.isCameraOpen,
             ready: !!state.isCameraReady,
-            rotation: state.cameraRotation || 0
+            rotation: state.cameraRotation || 0,
+            resolutionMode: state.cameraResolutionMode || 'adaptive',
+            requestedWidth: state.cameraWidth || null,
+            requestedHeight: state.cameraHeight || null,
+            adaptiveTargetWidth: state.cameraAdaptiveRequestedWidth || 0,
+            adaptiveTargetHeight: state.cameraAdaptiveRequestedHeight || 0,
+            actualWidth: state.cameraActualWidth || 0,
+            actualHeight: state.cameraActualHeight || 0
         },
         image: {
             index: state.currentImageIndex,
@@ -6238,7 +6287,8 @@ function main_debug_build_snapshot() {
             scale: state.scale, canvasX: state.canvasX, canvasY: state.canvasY,
             canvasW: DRAW_CONFIG.canvasW, canvasH: DRAW_CONFIG.canvasH,
             screenW: DRAW_CONFIG.screenW, screenH: DRAW_CONFIG.screenH,
-            rotationScaleLocked: !!state.rotationScaleLocked
+            rotation: main_fetch_active_rotation(),
+            domRotation: dom.canvasRotator?.dataset.rotation ?? null
         },
         history: { canUndo: history_validate_undo(), canRedo: history_validate_redo() },
         images: state.imageList.map((im, i) => ({
@@ -6294,7 +6344,7 @@ async function main_setup_debug_control() {
                         result = !!state.isCameraOpen;
                         break;
                     case 'lock':
-                        result = typeof cmd.value === 'boolean' ? main_toggle_rotation_scale_lock(cmd.value) : main_toggle_rotation_scale_lock();
+                        result = { error: '多指批注锁已永久固定并移除按钮，不能切换' };
                         break;
                     case 'zoom':
                         main_zoom_by(Number(cmd.factor) || 1.2);
@@ -6391,8 +6441,7 @@ window.main_set_current_image_rotation = main_set_current_image_rotation;
 window.main_rotate_selected_image_by = main_rotate_selected_image_by;
 window.main_update_image_rotation_transform = main_update_image_rotation_transform;
 window.main_sync_rotation_ui = main_sync_rotation_ui;
-window.main_sync_rotation_lock_ui = main_sync_rotation_lock_ui;
-window.main_toggle_rotation_scale_lock = main_toggle_rotation_scale_lock;
+window.main_delete_image = main_delete_image;
 window.main_discard_draw_session = main_discard_draw_session;
 window.main_finish_draw_session = main_finish_draw_session;
 window.main_load_session_from_disk = main_load_session_from_disk;

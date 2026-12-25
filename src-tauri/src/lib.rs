@@ -1752,6 +1752,9 @@ fn config_fetch_default() -> serde_json::Value {
         "defaultCamera": "",
         "cameraWidth": 1280,
         "cameraHeight": 720,
+        // [classroom-camera-edition] 自适应：按摄像头能力与显示区域自动匹配分辨率。
+        // 老配置没有该字段时会经由 config_validate_and_merge 自动补为 adaptive。
+        "cameraResolutionMode": "adaptive",
         "frameRateMode": "adaptive",
         "defaultRotation": 0,
         "dprLimit": 2,

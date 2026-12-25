@@ -1,3 +1,5 @@
+import { stageOverlayMatrix } from './stage-geometry.js';
+
 class RealtimeBatchDrawManager {
     constructor() {
         this.pendingCommands = [];
@@ -54,6 +56,7 @@ class RealtimeBatchDrawManager {
         this._overlayTransformScale = 0;
         this._overlayTransformX = 0;
         this._overlayTransformY = 0;
+        this._overlayTransformRotation = null;
         this._overlayDpr = 1;
         this._overlayDprSettleTimerId = null;
         this._overlayDprSettleMs = 300;
@@ -124,6 +127,7 @@ class RealtimeBatchDrawManager {
         this._overlayTransformScale = 0;
         this._overlayTransformX = 0;
         this._overlayTransformY = 0;
+        this._overlayTransformRotation = null;
     }
 
     init_overlay(container, screenW, screenH, dpr) {
@@ -144,6 +148,7 @@ class RealtimeBatchDrawManager {
         this._overlayTransformScale = 0;
         this._overlayTransformX = 0;
         this._overlayTransformY = 0;
+        this._overlayTransformRotation = null;
     }
 
     resize_overlay(screenW, screenH, dpr) {
@@ -157,6 +162,7 @@ class RealtimeBatchDrawManager {
         this._overlayTransformScale = 0;
         this._overlayTransformX = 0;
         this._overlayTransformY = 0;
+        this._overlayTransformRotation = null;
     }
 
     destroy_overlay() {
@@ -179,6 +185,7 @@ class RealtimeBatchDrawManager {
         lane._overlayDpr = this._overlayDpr;
         lane._tileRenderer = this._tileRenderer;
         lane._sync_overlay_transform = this._sync_overlay_transform;
+        lane._overlayTransformRotation = null;
         lane.frameRateMode = this.frameRateMode;
         lane.currentFps = this.currentFps;
         lane.drawInterval = this.drawInterval;
@@ -203,46 +210,38 @@ class RealtimeBatchDrawManager {
         const scale = window.state.scale || 1;
         const canvasX = window.state.canvasX || 0;
         const canvasY = window.state.canvasY || 0;
+        const rotation = window.main_fetch_active_rotation ? window.main_fetch_active_rotation() : 0;
         if (this._overlayTransformScale === scale &&
             this._overlayTransformX === canvasX &&
-            this._overlayTransformY === canvasY) {
+            this._overlayTransformY === canvasY &&
+            this._overlayTransformRotation === rotation) {
             return;
         }
         this._overlayTransformScale = scale;
         this._overlayTransformX = canvasX;
         this._overlayTransformY = canvasY;
-        this._overlayCtx.setTransform(scale * dpr, 0, 0, scale * dpr, canvasX * dpr, canvasY * dpr);
+        this._overlayTransformRotation = rotation;
+        const cfg = window.DRAW_CONFIG || {};
+        const matrix = stageOverlayMatrix(
+            { scale, canvasX, canvasY },
+            (cfg.canvasW || 1) / 2,
+            (cfg.canvasH || 1) / 2,
+            rotation,
+            dpr
+        );
+        this._overlayCtx.setTransform(matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5]);
     }
 
     clear_overlay() {
         if (!this._overlayCtx) return;
         this._overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
-
-        if (this._dirtyBoundsCanvas) {
-            const s = window.state.scale || 1;
-            const dpr = this._overlayDpr;
-            const ox = (window.state.canvasX || 0) * dpr;
-            const oy = (window.state.canvasY || 0) * dpr;
-            const x = Math.floor(this._dirtyBoundsCanvas.x * s * dpr + ox - 1);
-            const y = Math.floor(this._dirtyBoundsCanvas.y * s * dpr + oy - 1);
-            const w = Math.ceil((this._dirtyBoundsCanvas.x2 - this._dirtyBoundsCanvas.x) * s * dpr + 2);
-            const h = Math.ceil((this._dirtyBoundsCanvas.y2 - this._dirtyBoundsCanvas.y) * s * dpr + 2);
-            const cw = this._overlayCanvas.width;
-            const ch = this._overlayCanvas.height;
-            const clampX = Math.max(0, Math.min(x, cw));
-            const clampY = Math.max(0, Math.min(y, ch));
-            const clampW = Math.max(0, Math.min(w, cw - clampX));
-            const clampH = Math.max(0, Math.min(h, ch - clampY));
-            if (clampW > 0 && clampH > 0) {
-                this._overlayCtx.clearRect(clampX, clampY, clampW, clampH);
-            }
-        } else {
-            this._overlayCtx.clearRect(0, 0, this._overlayCanvas.width, this._overlayCanvas.height);
-        }
+        // 旋转后的脏区是旋转矩形，直接整屏清除一次最稳妥（只在整笔结束时调用）。
+        this._overlayCtx.clearRect(0, 0, this._overlayCanvas.width, this._overlayCanvas.height);
         this._dirtyBoundsCanvas = null;
         this._overlayTransformScale = 0;
         this._overlayTransformX = 0;
         this._overlayTransformY = 0;
+        this._overlayTransformRotation = null;
     }
 
     _each_visible_tile(fn) {
